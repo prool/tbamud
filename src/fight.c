@@ -94,18 +94,25 @@ int compute_armor_class(struct char_data *ch)
 
 void update_pos(struct char_data *victim)
 {
-  if ((GET_HIT(victim) > 0) && (GET_POS(victim) > POS_STUNNED))
-    return;
-  else if (GET_HIT(victim) > 0)
-    GET_POS(victim) = POS_STANDING;
-  else if (GET_HIT(victim) <= -11)
-    GET_POS(victim) = POS_DEAD;
-  else if (GET_HIT(victim) <= -6)
-    GET_POS(victim) = POS_MORTALLYW;
-  else if (GET_HIT(victim) <= -3)
-    GET_POS(victim) = POS_INCAP;
-  else
-    GET_POS(victim) = POS_STUNNED;
+  if (GET_HIT(victim) > 0) {
+    if (GET_POS(victim) <= POS_STUNNED)
+      GET_POS(victim) = POS_STANDING;
+    clear_pet_combat_if_idle(victim);
+  } else {
+    if (GET_HIT(victim) <= -11)
+      GET_POS(victim) = POS_DEAD;
+    else if (GET_HIT(victim) <= -6)
+      GET_POS(victim) = POS_MORTALLYW;
+    else if (GET_HIT(victim) <= -3)
+      GET_POS(victim) = POS_INCAP;
+    else
+      GET_POS(victim) = POS_STUNNED;
+    if (is_player_pet(victim))
+      victim->mob_specials.fought_as_player_pet = TRUE;
+  }
+  /* Healing during a lethal hit's messages lets a later hit cause a new death. */
+  if (GET_POS(victim) > POS_DEAD)
+    victim->char_specials.lethal_hit_pending = FALSE;
 }
 
 void check_killer(struct char_data *ch, struct char_data *vict)
@@ -166,13 +173,17 @@ void set_fighting(struct char_data *ch, struct char_data *vict)
 
   FIGHTING(ch) = vict;
   GET_POS(ch) = POS_FIGHTING;
-
+  if (is_player_pet(ch))
+    ch->mob_specials.fought_as_player_pet = TRUE;
+  if (is_player_pet(vict))
+    vict->mob_specials.fought_as_player_pet = TRUE;
 }
 
-/* remove a char from the list of fighting chars */
+/* Remove a character's outgoing combat link and update both endpoints. */
 void stop_fighting(struct char_data *ch)
 {
   struct char_data *temp;
+  struct char_data *opponent = FIGHTING(ch);
 
   if (ch == next_combat_list)
     next_combat_list = ch->next_fighting;
@@ -182,6 +193,7 @@ void stop_fighting(struct char_data *ch)
   FIGHTING(ch) = NULL;
   GET_POS(ch) = POS_STANDING;
   update_pos(ch);
+  clear_pet_combat_if_idle(opponent);
 }
 
 static void make_corpse(struct char_data *ch)
@@ -214,7 +226,7 @@ static void make_corpse(struct char_data *ch)
   SET_BIT_AR(GET_OBJ_EXTRA(corpse), ITEM_NODONATE);
   GET_OBJ_VAL(corpse, 0) = 0;	/* You can't store stuff in a corpse */
   GET_OBJ_VAL(corpse, 3) = 1;	/* corpse identifier */
-  GET_OBJ_WEIGHT(corpse) = GET_WEIGHT(ch) + IS_CARRYING_W(ch);
+  GET_OBJ_WEIGHT(corpse) = GET_WEIGHT(ch);
   GET_OBJ_RENT(corpse) = 100000;
   if (IS_NPC(ch))
     GET_OBJ_TIMER(corpse) = CONFIG_MAX_NPC_CORPSE_TIME;
@@ -223,8 +235,10 @@ static void make_corpse(struct char_data *ch)
 
   /* transfer character's inventory to the corpse */
   corpse->contains = ch->carrying;
-  for (o = corpse->contains; o != NULL; o = o->next_content)
+  for (o = corpse->contains; o != NULL; o = o->next_content) {
     o->in_obj = corpse;
+    GET_OBJ_WEIGHT(corpse) += GET_OBJ_WEIGHT(o);
+  }
   object_list_new_owner(corpse, NULL);
 
   /* transfer character's equipment to the corpse */
@@ -273,10 +287,37 @@ void death_cry(struct char_data *ch)
       send_to_room(world[IN_ROOM(ch)].dir_option[door]->to_room, "Your blood freezes as you hear someone's death cry.\r\n");
 }
 
-void raw_kill(struct char_data * ch, struct char_data * killer)
+/* A healed character can take another hit in the same combat message. Death
+ * scripts, on the other hand, run standing while extraction is inevitable. */
+static bool death_already_started(const struct char_data *victim)
 {
-struct char_data *i;
+  return DEAD(victim) || victim->char_specials.death_in_progress ||
+         (victim->char_specials.lethal_hit_pending && GET_POS(victim) == POS_DEAD);
+}
 
+static struct kill_witnesses *witnesses_to_death(struct char_data *victim, struct char_data *killer)
+{
+  if (!IS_NPC(victim) || killer == victim)
+    return NULL;
+  return note_kill_witnesses(killer, IN_ROOM(victim));
+}
+
+static void finish_kill(struct char_data *ch, struct char_data *killer,
+                        struct kill_witnesses *witnesses, bool apply_death_penalty)
+{
+  /* Removing affects below can strip a pet's charm before quest checks. */
+  const bool victim_was_player_pet = is_player_pet_kill(ch);
+
+  ch->char_specials.death_in_progress = TRUE;
+  if (apply_death_penalty) {
+    gain_exp(ch, -(GET_EXP(ch) / 2));
+    if (!IS_NPC(ch)) {
+      REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_KILLER);
+      REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_THIEF);
+    }
+  }
+
+  begin_pet_combat_action();
   if (FIGHTING(ch))
     stop_fighting(ch);
 
@@ -292,14 +333,7 @@ struct char_data *i;
   } else
     death_cry(ch);
 
-  if (killer) {
-    if (killer->group) {
-      while ((i = (struct char_data *) simple_list(killer->group->members)) != NULL)
-        if(IN_ROOM(i) == IN_ROOM(ch)  || (world[IN_ROOM(i)].zone == world[IN_ROOM(ch)].zone))
-          autoquest_trigger_check(i, ch, NULL, AQ_MOB_KILL);      
-    } else
-        autoquest_trigger_check(killer, ch, NULL, AQ_MOB_KILL);
-  }
+  credit_kill_mob_stage(witnesses, ch);
 
   /* Alert Group if Applicable */
   if (GROUP(ch))
@@ -308,43 +342,44 @@ struct char_data *i;
   update_pos(ch);
 
   make_corpse(ch);
+  if (victim_was_player_pet)
+    ch->mob_specials.died_as_player_pet = TRUE;
   extract_char(ch);
+  ch->char_specials.death_in_progress = FALSE;
 
-  if (killer) {
-    autoquest_trigger_check(killer, NULL, NULL, AQ_MOB_SAVE);
-    autoquest_trigger_check(killer, NULL, NULL, AQ_ROOM_CLEAR);
-  }
+  /* A death script may move the victim or anyone on the killer's side. */
+  credit_kill_witnesses(witnesses, ch);
+  end_pet_combat_action();
 }
 
-void die(struct char_data * ch, struct char_data * killer)
+void raw_kill(struct char_data *ch, struct char_data *killer)
 {
-  gain_exp(ch, -(GET_EXP(ch) / 2));
-  if (!IS_NPC(ch)) {
-    REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_KILLER);
-    REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_THIEF);
-  }
-  raw_kill(ch, killer);
+  if (!death_already_started(ch))
+    finish_kill(ch, killer, witnesses_to_death(ch, killer), FALSE);
+}
+
+void die(struct char_data *ch, struct char_data *killer)
+{
+  if (!death_already_started(ch))
+    finish_kill(ch, killer, witnesses_to_death(ch, killer), TRUE);
 }
 
 static void perform_group_gain(struct char_data *ch, int base,
 			     struct char_data *victim)
 {
-  int share, hap_share;
+  int cap, share, award;
 
-  share = MIN(CONFIG_MAX_EXP_GAIN, MAX(1, base));
+  cap = MAX(0, CONFIG_MAX_EXP_GAIN);
+  share = MIN(cap, MAX(1, base));
+  award = MIN(cap, calculate_exp_gain(ch, share));
 
-  if ((IS_HAPPYHOUR) && (IS_HAPPYEXP))
-  {
-    /* This only reports the correct amount - the calc is done in gain_exp */
-    hap_share = share + (int)((float)share * ((float)HAPPY_EXP / (float)(100)));
-    share = MIN(CONFIG_MAX_EXP_GAIN, MAX(1, hap_share));
-  }
-  if (share > 1)
-    send_to_char(ch, "You receive your share of experience -- %d points.\r\n", share);
-  else
+  if (award > 1)
+    send_to_char(ch, "You receive your share of experience -- %d points.\r\n", award);
+  else if (award == 1)
     send_to_char(ch, "You receive your share of experience -- one measly little point!\r\n");
 
-  gain_exp(ch, share);
+  /* gain_exp applies the bonus and cap for player characters. */
+  gain_exp(ch, IS_NPC(ch) ? award : share);
   change_alignment(ch, victim);
 }
 
@@ -376,7 +411,7 @@ static void group_gain(struct char_data *ch, struct char_data *victim)
 
 static void solo_gain(struct char_data *ch, struct char_data *victim)
 {
-  int exp, happy_exp;
+  int exp, award;
 
   exp = MIN(CONFIG_MAX_EXP_GAIN, GET_EXP(victim) / 3);
 
@@ -388,17 +423,14 @@ static void solo_gain(struct char_data *ch, struct char_data *victim)
 
   exp = MAX(exp, 1);
 
-  if (IS_HAPPYHOUR && IS_HAPPYEXP) {
-    happy_exp = exp + (int)((float)exp * ((float)HAPPY_EXP / (float)(100)));
-    exp = MAX(happy_exp, 1);
-  }
+  award = calculate_exp_gain(ch, exp);
 
-  if (exp > 1)
-    send_to_char(ch, "You receive %d experience points.\r\n", exp);
-  else
+  if (award > 1)
+    send_to_char(ch, "You receive %d experience points.\r\n", award);
+  else if (award == 1)
     send_to_char(ch, "You receive one lousy experience point.\r\n");
 
-  gain_exp(ch, exp);
+  gain_exp(ch, IS_NPC(ch) ? award : exp);
   change_alignment(ch, victim);
 }
 
@@ -604,22 +636,20 @@ int skill_message(int dam, struct char_data *ch, struct char_data *vict,
   return (0);
 }
 
-/* This function returns the following codes:
- *	< 0	Victim died.
- *	= 0	No damage.
- *	> 0	How much damage done. */
-int damage(struct char_data *ch, struct char_data *victim, int dam, int attacktype)
+static int apply_damage(struct char_data *ch, struct char_data *victim, int dam, int attacktype)
 {
   long local_gold = 0, happy_gold = 0;
   char local_buf[256];
   struct char_data *tmp_char;
   struct obj_data *corpse_obj;
+  struct kill_witnesses *witnesses = NULL;
+  bool attacker_was_pet, victim_was_pet, lethal_hit;
+
+  /* A combat or death message can trigger another hit on the same victim. */
+  if (death_already_started(victim))
+    return (-1);
 
   if (GET_POS(victim) <= POS_DEAD) {
-    /* This is "normal"-ish now with delayed extraction. -gg 3/15/2001 */
-    if (PLR_FLAGGED(victim, PLR_NOTDEADYET) || MOB_FLAGGED(victim, MOB_NOTDEADYET))
-      return (-1);
-
     log("SYSERR: Attempt to damage corpse '%s' in room #%d by '%s'.",
         GET_NAME(victim), GET_ROOM_VNUM(IN_ROOM(victim)), GET_NAME(ch));
     die(victim, ch);
@@ -649,10 +679,21 @@ int damage(struct char_data *ch, struct char_data *victim, int dam, int attackty
   if (!IS_NPC(victim) && ((GET_LEVEL(victim) >= LVL_IMMORT) && PRF_FLAGGED(victim, PRF_NOHASSLE)))
     dam = 0;
 
+  attacker_was_pet = ch != victim && is_player_pet(ch);
+  victim_was_pet = ch != victim && is_player_pet(victim);
   dam = damage_mtrigger(ch, victim, dam, attacktype);
   if (dam == -1) {
   	return (0);
   }
+  if (DEAD(victim))
+    return (-1);
+
+  /* A damage trigger may break charm before either side starts fighting.
+   * A downed target may never acquire a combat link at all. */
+  if (attacker_was_pet)
+    ch->mob_specials.fought_as_player_pet = TRUE;
+  if (victim_was_pet)
+    victim->mob_specials.fought_as_player_pet = TRUE;
 
   if (victim != ch) {
     /* Start the attacker fighting the victim */
@@ -682,12 +723,19 @@ int damage(struct char_data *ch, struct char_data *victim, int dam, int attackty
   /* Set the maximum damage per round and subtract the hit points */
   dam = MAX(MIN(dam, 100), 0);
   GET_HIT(victim) -= dam;
+  update_pos(victim);
+
+  /* The hit has landed. XP and combat messages may run scripts that move
+   * the victim, the killer or their group before death processing finishes. */
+  lethal_hit = GET_POS(victim) == POS_DEAD;
+  if (lethal_hit) {
+    victim->char_specials.lethal_hit_pending = TRUE;
+    witnesses = witnesses_to_death(victim, ch);
+  }
 
   /* Gain exp for the hit */
   if (ch != victim)
     gain_exp(ch, GET_LEVEL(victim) * dam);
-
-  update_pos(victim);
 
   /* skill_message sends a message from the messages file in lib/misc.
    * dam_message just sends a generic "You hit $n extremely hard.".
@@ -757,12 +805,22 @@ int damage(struct char_data *ch, struct char_data *victim, int dam, int attackty
     }
   }
 
-  /* stop someone from fighting if they're stunned or worse */
+  /* A message script may have purged the victim or completed a nested kill. */
+  if (lethal_hit)
+    victim->char_specials.lethal_hit_pending = FALSE;
+  if (DEAD(victim)) {
+    free_kill_witnesses(witnesses);
+    return (-1);
+  }
+
   if (GET_POS(victim) <= POS_STUNNED && FIGHTING(victim) != NULL)
     stop_fighting(victim);
 
   /* Uh oh.  Victim died. */
   if (GET_POS(victim) == POS_DEAD) {
+    if (!lethal_hit)
+      witnesses = witnesses_to_death(victim, ch);
+    victim->char_specials.death_in_progress = TRUE;
     if (ch != victim && (IS_NPC(victim) || victim->desc)) {
       if (GROUP(ch))
 	group_gain(ch, victim);
@@ -771,7 +829,9 @@ int damage(struct char_data *ch, struct char_data *victim, int dam, int attackty
     }
 
     if (!IS_NPC(victim)) {
-      mudlog(BRF, MAX(LVL_IMMORT, MAX(GET_INVIS_LEV(ch), GET_INVIS_LEV(victim))), 
+      /* ch is whatever did the killing, and a mob has no invis level to
+       * read: asking for one logs a SYSERR on every such death. */
+      mudlog(BRF, MAX(LVL_IMMORT, MAX(IS_NPC(ch) ? 0 : GET_INVIS_LEV(ch), GET_INVIS_LEV(victim))), 
         TRUE, "%s killed by %s at %s", GET_NAME(victim), GET_NAME(ch), world[IN_ROOM(victim)].name);
       if (MOB_FLAGGED(ch, MOB_MEMORY))
 	forget(ch, victim);
@@ -788,26 +848,46 @@ int damage(struct char_data *ch, struct char_data *victim, int dam, int attackty
       sprintf(local_buf,"%ld", (long)local_gold);
     }
 
-    die(victim, ch);
+    finish_kill(victim, ch, witnesses, TRUE);
     if (GROUP(ch) && (local_gold > 0) && PRF_FLAGGED(ch, PRF_AUTOSPLIT) ) {
-      generic_find("corpse", FIND_OBJ_ROOM, ch, &tmp_char, &corpse_obj);
+      generic_find("last.corpse", FIND_OBJ_ROOM, ch, &tmp_char, &corpse_obj);
       if (corpse_obj) {
-        do_get(ch, "all.coin corpse", 0, 0);
+        do_get(ch, "all.coin last.corpse", 0, 0);
         do_split(ch, local_buf, 0, 0);
       }
       /* need to remove the gold from the corpse */
     } else if (!IS_NPC(ch) && (ch != victim) && PRF_FLAGGED(ch, PRF_AUTOGOLD)) {
-      do_get(ch, "all.coin corpse", 0, 0);
+      do_get(ch, "all.coin last.corpse", 0, 0);
     }
     if (!IS_NPC(ch) && (ch != victim) && PRF_FLAGGED(ch, PRF_AUTOLOOT)) {
-      do_get(ch, "all corpse", 0, 0);
+      /* last.corpse, not corpse: obj_to_room() appends, so a plain name
+       * finds the oldest corpse in the room, not the one just made. */
+      do_get(ch, "all last.corpse", 0, 0);
     }
     if (IS_NPC(victim) && !IS_NPC(ch) && PRF_FLAGGED(ch, PRF_AUTOSAC)) {
-      do_sac(ch,"corpse",0,0);
+      do_sac(ch, "last.corpse", 0, 0);
     }
     return (-1);
   }
+  /* A message script may instead have healed the victim. */
+  free_kill_witnesses(witnesses);
+  if (attacker_was_pet)
+    clear_pet_combat_if_idle(ch);
+  if (victim_was_pet)
+    clear_pet_combat_if_idle(victim);
   return (dam);
+}
+
+/* Return -1 for a kill, otherwise the damage dealt. A hit can trigger
+ * movement or another death before its quest checks have finished. */
+int damage(struct char_data *ch, struct char_data *victim, int dam, int attacktype)
+{
+  int result;
+
+  begin_pet_combat_action();
+  result = apply_damage(ch, victim, dam, attacktype);
+  end_pet_combat_action();
+  return result;
 }
 
 /* Calculate the THAC0 of the attacker. 'victim' currently isn't used but you

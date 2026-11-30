@@ -363,6 +363,7 @@ cpp_extern const struct command_info cmd_info[] = {
   { "zunlock"  , "zunlock" , POS_DEAD    , do_zunlock  , LVL_GOD, 0 },
   { "zcheck"   , "zcheck"  , POS_DEAD    , do_zcheck   , LVL_BUILDER, 0 },
   { "zpurge"   , "zpurge"  , POS_DEAD    , do_zpurge   , LVL_BUILDER, 0 },
+  { "zdelete"  , "zdelete" , POS_DEAD    , do_zdelete  , LVL_IMPL, 0 },
 
   { "\n", "zzzzzzz", 0, 0, 0, 0 } };    /* this must be last */
 
@@ -461,6 +462,10 @@ void sort_commands(void)
     num_of_cmds++;
   num_of_cmds++;  /* \n */
 
+  /* Rebuilt, not built. aedit rebuilds the command table on every save and
+   * calls this again to match; each of those runs allocated a fresh array
+   * and dropped the previous one on the floor. */
+  free(cmd_sort_info);
   CREATE(cmd_sort_info, int, num_of_cmds);
 
   for (a = 0; a < num_of_cmds; a++)
@@ -470,6 +475,22 @@ void sort_commands(void)
   qsort(cmd_sort_info + 1, num_of_cmds - 2, sizeof(int), sort_commands_helper);
 }
 
+
+/* A zdelete report stands for exactly one command, and this is what ends
+ * it. It is called for every command that is not zdelete itself, and for
+ * one a command trigger or the script interpreter took over -- that was
+ * still a command typed after the report, whatever became of it. zdelete
+ * cannot be cancelled here, because that would cancel the confirmation it
+ * exists to allow, so do_zdelete ends its own report on every path but a
+ * fresh one. */
+static void cancel_zdelete(struct char_data *ch)
+{
+  if (!ch->desc || !ch->desc->zdelete_armed)
+    return;
+  ch->desc->zdelete_armed = FALSE;
+  send_to_char(ch, "The pending deletion of zone %d is cancelled.\r\n",
+               ch->desc->zdelete_zone);
+}
 
 /* This is the actual command interpreter called from game_loop() in comm.c
  * It makes sure you are the proper level and position to execute the command,
@@ -504,13 +525,18 @@ void command_interpreter(struct char_data *ch, char *argument)
     cont = command_wtrigger(ch, arg, line);              /* any world triggers ? */
     if (!cont) cont = command_mtrigger(ch, arg, line);   /* any mobile triggers ? */
     if (!cont) cont = command_otrigger(ch, arg, line);   /* any object triggers ? */
-    if (cont) return;                                    /* yes, command trigger took over */
+    if (cont) {                                          /* yes, command trigger took over */
+      cancel_zdelete(ch);
+      return;
+    }
   }
 
   /* Allow IMPLs to switch into mobs to test the commands. */
    if (IS_NPC(ch) && ch->desc && GET_LEVEL(ch->desc->original) >= LVL_IMPL) {
-     if (script_command_interpreter(ch, argument))
+     if (script_command_interpreter(ch, argument)) {
+       cancel_zdelete(ch);
        return;
+     }
    }
 
   for (length = strlen(arg), cmd = 0; *complete_cmd_info[cmd].command != '\n'; cmd++)
@@ -518,6 +544,13 @@ void command_interpreter(struct char_data *ch, char *argument)
        !strncmp(complete_cmd_info[cmd].command, arg, length))
       if (GET_LEVEL(ch) >= complete_cmd_info[cmd].minimum_level)
         break;
+
+  /* Every command but zdelete ends a standing zdelete report, so a
+   * confirmation can only ever land on the zone the operator was looking at
+   * when they typed it. */
+  if (*complete_cmd_info[cmd].command == '\n' ||
+      complete_cmd_info[cmd].command_pointer != do_zdelete)
+    cancel_zdelete(ch);
 
   /* it's not a 'real' command, so it's a social */
 
@@ -546,7 +579,9 @@ void command_interpreter(struct char_data *ch, char *argument)
           send_to_char(ch, "\r\nDid you mean:\r\n");
           found = 1;
         }
-        send_to_char(ch, "  %s\r\n", cmd_info[cmd].command);
+        /* \t( \t) is a <send> with no href, which sends its own text: for a
+         * command that is exactly what a click should do. */
+        send_to_char(ch, "  \t(%s\t)\r\n", cmd_info[cmd].command);
       }
     }
   }
@@ -618,6 +653,7 @@ ACMD(do_alias)
     return;
 
   repl = any_one_arg(argument, arg);
+  skip_spaces(&repl);
 
   if (!*arg) {			/* no argument specified -- list currently defined aliases */
     send_to_char(ch, "Currently defined aliases:\r\n");
@@ -630,22 +666,24 @@ ACMD(do_alias)
       }
     }
   } else {			/* otherwise, add or remove aliases */
-    /* is this an alias we've already defined? */
-    if ((a = find_alias(GET_ALIASES(ch), arg)) != NULL) {
+    a = find_alias(GET_ALIASES(ch), arg);
+    if (!*repl && !a) {
+      send_to_char(ch, "No such alias.\r\n");
+      return;
+    }
+    if (*repl && !str_cmp(arg, "alias")) {
+      send_to_char(ch, "You can't alias 'alias'.\r\n");
+      return;
+    }
+
+    if (a) {
       REMOVE_FROM_LIST(a, GET_ALIASES(ch), next);
       free_alias(a);
     }
-    /* if no replacement string is specified, assume we want to delete */
     if (!*repl) {
-      if (a == NULL)
-	send_to_char(ch, "No such alias.\r\n");
-      else
-	send_to_char(ch, "Alias deleted.\r\n");
-    } else {			/* otherwise, either add or redefine an alias */
-      if (!str_cmp(arg, "alias")) {
-	send_to_char(ch, "You can't alias 'alias'.\r\n");
-	return;
-      }
+      save_char(ch);
+      send_to_char(ch, "Alias deleted.\r\n");
+    } else {
       CREATE(a, struct alias_data, 1);
       a->alias = strdup(arg);
       delete_doubledollar(repl);
@@ -697,6 +735,14 @@ static int perform_complex_alias(struct txt_q *input_q, char *orig, struct alias
       write_point = buf;
     } else if (*temp == ALIAS_VAR_CHAR) {
       temp++;
+      /* A replacement ending in a bare '$' leaves nothing for temp to point
+       * at.  Every branch below treats the '$' as an introducer and writes
+       * only what the code after it stands for, so there is nothing to write
+       * here -- but the last of them copied the terminator into the output
+       * buffer, and the loop's own temp++ then stepped over it and carried on
+       * reading whatever followed the replacement in memory. */
+      if (!*temp)
+        break;
       if ((num = *temp - '1') < num_of_tokens && num >= 0) {
         if ((write_point - buf) + strlen(tokens[num]) >= MAX_RAW_INPUT_LENGTH)
           goto overflow;
@@ -971,14 +1017,18 @@ int is_abbrev(const char *arg1, const char *arg2)
 }
 
 /* Return first space-delimited token in arg1; remainder of string in arg2.
- * NOTE: Requires sizeof(arg2) >= sizeof(string) */
+ * NOTE: Requires sizeof(arg2) >= sizeof(string)
+ * NOTE: arg2 may alias string -- half_chop(buf, arg, buf) is how most of the
+ *       tree consumes a line one token at a time -- so the remainder is moved
+ *       with memmove().  arg1 must NOT alias string; any_one_arg() writes it
+ *       while still reading. */
 void half_chop(char *string, char *arg1, char *arg2)
 {
   char *temp;
 
   temp = any_one_arg(string, arg1);
   skip_spaces(&temp);
-  strcpy(arg2, temp);	/* strcpy: OK (documentation) */
+  memmove(arg2, temp, strlen(temp) + 1);	/* memmove: arg2 may alias string */
 }
 
 /* Used in specprocs, mostly.  (Exactly) matches "command" to cmd number */
@@ -1074,6 +1124,7 @@ static int perform_dupe_check(struct descriptor_data *d)
       /* Original descriptor was switched, booting it and restoring normal body control. */
 
       write_to_output(d, "\r\nMultiple login detected -- disconnecting.\r\n");
+      close_descriptor_editors(k);
       STATE(k) = CON_CLOSE;
       pref_temp=GET_PREF(k->character);
       if (!target) {
@@ -1087,11 +1138,13 @@ static int perform_dupe_check(struct descriptor_data *d)
     } else if (k->character && GET_IDNUM(k->character) == id && k->original) {
       /* Character taking over their own body, while an immortal was switched to it. */
 
+      close_descriptor_editors(k);
       do_return(k->character, NULL, 0, 0);
     } else if (k->character && GET_IDNUM(k->character) == id) {
       /* Character taking over their own body. */
       pref_temp=GET_PREF(k->character);
 
+      close_descriptor_editors(k);
       if (!target && STATE(k) == CON_PLAYING) {
 	write_to_output(k, "\r\nThis body has been usurped!\r\n");
 	target = k->character;
@@ -1165,6 +1218,9 @@ static int perform_dupe_check(struct descriptor_data *d)
   d->character->char_specials.timer = 0;
   REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_MAILING);
   REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_WRITING);
+  REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_BUG);
+  REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_IDEA);
+  REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_TYPO);
   STATE(d) = CON_PLAYING;
   MXPSendTag( d, "<VERSION>" );
 
@@ -1199,8 +1255,11 @@ static bool perform_new_char_dupe_check(struct descriptor_data *d)
   struct descriptor_data *k, *next_k;
   bool found = FALSE;
 
-  /* Now that this descriptor has successfully logged in, disconnect all
-   * other descriptors controlling a character with the same ID number. */
+  if (!d || !d->character || !GET_NAME(d->character))
+    return (FALSE);
+
+  /* Once the player confirms a new character name, disconnect any other
+   * descriptors already using that name. */
 
   for (k = descriptor_list; k; k = next_k) {
     next_k = k->next;
@@ -1208,16 +1267,14 @@ static bool perform_new_char_dupe_check(struct descriptor_data *d)
     if (k == d)
       continue;
 
-   if (k->character == NULL)
+    if (k->character == NULL || GET_NAME(k->character) == NULL)
       continue;
 
     /* Do the player names match? */
-    if (!strcmp(GET_NAME(k->character), GET_NAME(d->character))) {
+    if (!str_cmp(GET_NAME(k->character), GET_NAME(d->character))) {
       /* Check the other character is still in creation? */
-      if ((STATE(k) > CON_PLAYING) && (STATE(k) < CON_QCLASS)) {
-        /* Boot the older one */
-        k->character->desc = NULL;
-        k->character = NULL;
+      if ((STATE(k) > CON_PLAYING) && (STATE(k) <= CON_QCLASS)) {
+        /* Boot the older one; keep k->character attached so close_socket frees it */
         k->original = NULL;
         write_to_output(k, "\r\nMultiple login detected -- disconnecting.\r\n");
         STATE(k) = CON_CLOSE;
@@ -1227,14 +1284,17 @@ static bool perform_new_char_dupe_check(struct descriptor_data *d)
         found = TRUE;
       } else {
         /* Something went VERY wrong, boot both chars */
-        k->character->desc = NULL;
-        k->character = NULL;
+        close_descriptor_editors(k);
+        if (IS_PLAYING(k) || STATE(k) == CON_DISCONNECT) {
+          k->character->desc = NULL;
+          k->character = NULL;
+        }
         k->original = NULL;
         write_to_output(k, "\r\nMultiple login detected -- disconnecting.\r\n");
         STATE(k) = CON_CLOSE;
 
-        d->character->desc = NULL;
-        d->character = NULL;
+        /* Keep d->character attached so close_socket frees the creation struct */
+        close_descriptor_editors(d);
         d->original = NULL;
         write_to_output(d, "\r\nSorry, due to multiple connections, all your connections are being closed.\r\n");
         write_to_output(d, "\r\nPlease reconnect.\r\n");
@@ -1242,7 +1302,7 @@ static bool perform_new_char_dupe_check(struct descriptor_data *d)
 
         mudlog(NRM, LVL_GOD, TRUE, "SYSERR: Multiple logins with 1st in-game and the 2nd in char creation.");
 
-        found = TRUE;
+        return (TRUE);
       }
     }
   }
@@ -1331,9 +1391,12 @@ EVENTFUNC(get_protocols)
   len += snprintf(buf + len, MAX_STRING_LENGTH - len,   "\tO[\toMSDP\tO] \tw%s\tn | ", d->pProtocol->bMSDP ? "Yes" : "No");
   snprintf(buf + len, MAX_STRING_LENGTH - len,   "\tO[\toATCP\tO] \tw%s\tn\r\n\r\n", d->pProtocol->bATCP ? "Yes" : "No");
    
-  write_to_output(d, buf, 0);
+  /* buf carries the client's own TTYPE string (CLIENT_ID), so it must be
+   * an argument to a %s, never the format itself: a client whose terminal
+   * type is "%s%n" would otherwise have write_to_output() interpret it. */
+  write_to_output(d, "%s", buf);
     
-  write_to_output(d, GREETINGS, 0); 
+  write_to_output(d, "%s", GREETINGS);
   STATE(d) = CON_GET_NAME;
   return 0;
 }
@@ -1438,6 +1501,9 @@ void nanny(struct descriptor_data *d, char *arg)
           /* undo it just in case they are set */
           REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_WRITING);
           REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_MAILING);
+          REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_BUG);
+          REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_IDEA);
+          REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_TYPO);
           REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_CRYO);
           d->character->player.time.logon = time(0);
           write_to_output(d, "Password: ");
@@ -1477,6 +1543,8 @@ void nanny(struct descriptor_data *d, char *arg)
 	return;
       }
       perform_new_char_dupe_check(d);
+      if (STATE(d) == CON_CLOSE)
+	return;
       write_to_output(d, "New character.\r\nGive me a password for %s: ", GET_PC_NAME(d->character));
       echo_off(d);
       STATE(d) = CON_NEWPASSWD;

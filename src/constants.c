@@ -253,6 +253,7 @@ const char *preference_bits[] = {
   "AUTOKEY",
   "AUTODOOR",
   "ZONERESETS",
+  "VERBOSE",
   "\n"
 };
 
@@ -875,9 +876,8 @@ const char *trig_types[] = {
   "Cast",
   "Leave",
   "Door",
-  "UNUSED",
+  "Damage",
   "Time",
-	"Damage",
   "\n"
 };
 

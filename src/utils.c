@@ -12,6 +12,7 @@
 
 #include "conf.h"
 #include "sysdep.h"
+#include <limits.h>
 #include "structs.h"
 #include "utils.h"
 #include "db.h"
@@ -20,6 +21,7 @@
 #include "screen.h"
 #include "spells.h"
 #include "handler.h"
+#include "fight.h"
 #include "interpreter.h"
 #include "class.h"
 
@@ -188,12 +190,69 @@ int strn_cmp(const char *arg1, const char *arg2, int n)
  * @param format The message to log. Standard printf formatting and variable
  * arguments are allowed.
  * @param args The comma delimited, variable substitutions to make in str. */
+/* The per-topic files under log/ that the file command reads.  The autorun
+ * script used to fill them by grepping the syslog when the game exited, so
+ * between restarts they were stale, and a copyover never exits, so on a game
+ * that only ever copyovers they never changed at all.  The game appends each
+ * matching line itself now, as it is logged.  autorun still rotates the
+ * syslog and trims these files to their length; it no longer greps.
+ *
+ * The patterns are autorun's, matched as fgrep matched them: anywhere in the
+ * line, case-sensitively. */
+static const struct {
+  const char *pattern;
+  const char *file;
+} topic_logs[] = {
+  { "self-delete",    DELETES_LOGFILE    },
+  { "PCLEAN",         DELETES_LOGFILE    },
+  { "death trap",     DTS_LOGFILE        },
+  { "killed",         RIP_LOGFILE        },
+  { "Running",        RESTARTS_LOGFILE   },
+  { "advanced",       LEVELS_LOGFILE     },
+  { "equipment lost", RENTGONE_LOGFILE   },
+  { "usage",          USAGE_LOGFILE      },
+  { "new player",     NEWPLAYERS_LOGFILE },
+  { "SYSERR",         ERRORS_LOGFILE     },
+  { "(GC)",           GODCMDS_LOGFILE    },
+  { "Bad PW",         BADPWS_LOGFILE     },
+  { "OLC",            OLC_LOGFILE        },
+  { "get help on",    HELP_LOGFILE       },
+  { "trigger",        TRIGGER_LOGFILE    },
+  { NULL, NULL }
+};
+
+/* Append one already-formatted syslog line to every topic file it matches.
+ * Nothing in here may call log(): it would recurse.  A topic file that
+ * cannot be opened (no log/ directory, say) is simply not kept.  Several
+ * patterns can share a file; a line matching more than one of them is
+ * written to that file once. */
+static void log_to_topic_files(const char *timestr, const char *line)
+{
+  FILE *fl;
+  int i, j;
+
+  for (i = 0; topic_logs[i].pattern; i++) {
+    if (!strstr(line, topic_logs[i].pattern))
+      continue;
+    for (j = 0; j < i; j++)
+      if (!strcmp(topic_logs[j].file, topic_logs[i].file) &&
+          strstr(line, topic_logs[j].pattern))
+        break;
+    if (j < i)
+      continue;
+    if ((fl = fopen(topic_logs[i].file, "a")) == NULL)
+      continue;
+    fprintf(fl, "%-20.20s :: %s\n", timestr, line);
+    fclose(fl);
+  }
+}
+
 void basic_mud_vlog(const char *format, va_list args)
 {
   time_t ct = time(0);
-  char timestr[21];
+  char timestr[21], line[MAX_STRING_LENGTH];
   int i;
-  
+
   if (logfile == NULL) {
     puts("SYSERR: Using log() before stream was initialized!");
     return;
@@ -205,10 +264,12 @@ void basic_mud_vlog(const char *format, va_list args)
   for (i=0;i<21;i++) timestr[i]=0;
   strftime(timestr, sizeof(timestr), "%b %d %H:%M:%S %Y", localtime(&ct));
 
-  fprintf(logfile, "%-20.20s :: ", timestr);
-  vfprintf(logfile, format, args);
-  fputc('\n', logfile);
+  if (vsnprintf(line, sizeof(line), format, args) < 0)
+    strcpy(line, "SYSERR: log() could not format its message.");	/* strcpy: OK (literal < MAX_STRING_LENGTH) */
+  fprintf(logfile, "%-20.20s :: %s\n", timestr, line);
   fflush(logfile);
+
+  log_to_topic_files(timestr, line);
 }
 
 /** Log messages directly to syslog on disk, no display to in game immortals.
@@ -509,6 +570,84 @@ bool circle_follow(struct char_data *ch, struct char_data *victim)
   return (FALSE);
 }
 
+/* A stunned or rescued character can still be another combatant's target.
+ * Combat links to someone who left the room may linger until the next pulse. */
+bool has_combat_opponent(const struct char_data *ch)
+{
+  const struct char_data *attacker;
+  room_rnum room = IN_ROOM(ch);
+
+  if (room == NOWHERE)
+    return FALSE;
+  if (FIGHTING(ch) && IN_ROOM(FIGHTING(ch)) == room && !DEAD(FIGHTING(ch)))
+    return TRUE;
+  for (attacker = combat_list; attacker; attacker = attacker->next_fighting)
+    if (FIGHTING(attacker) == ch && IN_ROOM(attacker) == room && !DEAD(attacker))
+      return TRUE;
+  return FALSE;
+}
+
+/* Extraction runs after the pulse, so these pointers stay valid through
+ * movement triggers, attacks and any spells or deaths nested inside them. */
+static unsigned int pet_combat_action_depth;
+static struct pending_pet_clear {
+  struct char_data *pet;
+  struct pending_pet_clear *next;
+} *pending_pet_clears;
+
+void begin_pet_combat_action(void)
+{
+  ++pet_combat_action_depth;
+}
+
+/* Keep former pets identifiable until an attack or movement finishes.
+ * Only then can we tell whether the encounter has ended. */
+void clear_pet_combat_if_idle(struct char_data *ch)
+{
+  struct pending_pet_clear *entry;
+
+  if (!ch || !IS_NPC(ch) || DEAD(ch) || !ch->mob_specials.fought_as_player_pet ||
+      GET_POS(ch) <= POS_STUNNED || has_combat_opponent(ch))
+    return;
+  if (!pet_combat_action_depth) {
+    ch->mob_specials.fought_as_player_pet = FALSE;
+    return;
+  }
+  for (entry = pending_pet_clears; entry; entry = entry->next)
+    if (entry->pet == ch)
+      return;
+  CREATE(entry, struct pending_pet_clear, 1);
+  entry->pet = ch;
+  entry->next = pending_pet_clears;
+  pending_pet_clears = entry;
+}
+
+void end_pet_combat_action(void)
+{
+  struct pending_pet_clear *entry;
+
+  if (--pet_combat_action_depth)
+    return;
+  while ((entry = pending_pet_clears) != NULL) {
+    pending_pet_clears = entry->next;
+    clear_pet_combat_if_idle(entry->pet);
+    free(entry);
+  }
+}
+
+bool is_player_pet(const struct char_data *ch)
+{
+  return IS_NPC(ch) && AFF_FLAGGED(ch, AFF_CHARM) && ch->master &&
+         !IS_NPC(ch->master);
+}
+
+bool is_player_pet_kill(const struct char_data *victim)
+{
+  return IS_NPC(victim) &&
+         (is_player_pet(victim) || victim->mob_specials.fought_as_player_pet ||
+          victim->mob_specials.died_as_player_pet);
+}
+
 /** Call on a character (NPC or PC) to stop them from following someone and
  * to break any charm affect.
  * @todo Make the messages returned from the broken charm affect more
@@ -527,6 +666,10 @@ void stop_follower(struct char_data *ch)
     core_dump();
     return;
   }
+
+  /* A pet losing charm while downed or in combat stays marked until idle. */
+  if (is_player_pet(ch) && (GET_POS(ch) <= POS_STUNNED || has_combat_opponent(ch)))
+    ch->mob_specials.fought_as_player_pet = TRUE;
 
   if (AFF_FLAGGED(ch, AFF_CHARM)) {
     act("You realize that $N is a jerk!", FALSE, ch, 0, ch->master, TO_CHAR);
@@ -624,31 +767,46 @@ void add_follower(struct char_data *ch, struct char_data *leader)
 /** Reads the next non-blank line off of the input stream. Empty lines are
  * skipped. Lines which begin with '*' are considered to be comments and are
  * skipped.
- * @pre Caller must allocate memory for buf.
- * @post If a there is a line to be read, the newline character is removed from
- * the file line ending and the string is returned. Else a null string is
- * returned in buf.
+ * @pre Caller must allocate memory for buf, and bufsize must be its real size.
+ * @post If there is a line to be read, the line ending is removed and the
+ * result is placed in buf. A line too long for buf is truncated to fit and the
+ * rest of that line is discarded, so the next call always resumes on the
+ * following line of the file rather than on a fragment of this one.
  * @param[in] fl The file to be read from.
- * @param[out] buf The next non-blank line read from the file. Buffer given must
- * be at least READ_SIZE (256) characters large. */
-int get_line(FILE *fl, char *buf)
+ * @param[out] buf The next non-blank line read from the file.
+ * @param[in] bufsize The size of buf in bytes, including room for the
+ * terminating null. Must be at least 2.
+ * @retval 0 No line could be read; the contents of buf are unspecified.
+ * @retval >0 The number of lines advanced in the file, counting any comment or
+ * blank lines skipped to reach the one returned. */
+int get_line(FILE *fl, char *buf, size_t bufsize)
 {
-  char temp[READ_SIZE];
   int lines = 0;
-  int sl;
+  size_t sl = 0;
+
+  if (bufsize < 2)
+    return (0);
 
   do {
-    if (!fgets(temp, READ_SIZE, fl))
+    if (!fgets(buf, bufsize, fl))
       return (0);
     lines++;
-  } while (*temp == '*' || *temp == '\n' || *temp == '\r');
+    /* If the line was longer than the caller's buffer, discard the tail.  A
+     * fragment left in the stream is read as a line of its own by the next
+     * call, which desynchronises every record-oriented parser that reads a
+     * fixed number of lines per record. */
+    sl = strlen(buf);
+    if (sl > 0 && buf[sl - 1] != '\n') {
+      int c;
+      while ((c = getc(fl)) != EOF && c != '\n')
+        ;
+    }
+  } while (*buf == '*' || *buf == '\n' || *buf == '\r');
 
   /* Last line of file doesn't always have a \n, but it should. */
-  sl = strlen(temp);
-  while (sl > 0 && (temp[sl - 1] == '\n' || temp[sl - 1] == '\r'))
-    temp[--sl] = '\0';
+  while (sl > 0 && (buf[sl - 1] == '\n' || buf[sl - 1] == '\r'))
+    buf[--sl] = '\0';
 
-  strcpy(buf, temp); /* strcpy: OK, if buf >= READ_SIZE (256) */
   return (lines);
 }
 
@@ -1076,11 +1234,23 @@ int file_head( FILE *file, char *buf, size_t bufsize, int lines_to_read )
   {
     /* Don't use get_line to set lines_read because get_line will return
      * the number of comments skipped during reading. */
-    readstatus = get_line( file, line );
+    readstatus = get_line(file, line, sizeof(line));
 
     if (readstatus > 0)
     {
       n = snprintf( buf + buflen, bufsize - buflen, "%s\r\n", line);
+      /* snprintf() returns the length it WANTED to write.  Adding that
+       * unconditionally takes buflen past bufsize once the buffer fills,
+       * and the overflow marker below is then placed at buf + buflen -
+       * strlen(overflow) - 1, which is off the end of the caller's array.
+       * On truncation, say the buffer is exactly full instead. */
+      if (n < 0)
+        break;
+      if ((size_t) n >= bufsize - buflen)
+      {
+        buflen = bufsize;
+        break;
+      }
       buflen += n;
       lines_read++;
     }
@@ -1167,11 +1337,23 @@ int file_tail( FILE *file, char *buf, size_t bufsize, int lines_to_read )
   {
     /* Don't use get_line to set lines_read because get_line will return
      * the number of comments skipped during reading. */
-    readstatus = get_line( file, line );
+    readstatus = get_line(file, line, sizeof(line));
 
     if (readstatus > 0)
     {
       n = snprintf( buf + buflen, bufsize - buflen, "%s\r\n", line);
+      /* snprintf() returns the length it WANTED to write.  Adding that
+       * unconditionally takes buflen past bufsize once the buffer fills,
+       * and the overflow marker below is then placed at buf + buflen -
+       * strlen(overflow) - 1, which is off the end of the caller's array.
+       * On truncation, say the buffer is exactly full instead. */
+      if (n < 0)
+        break;
+      if ((size_t) n >= bufsize - buflen)
+      {
+        buflen = bufsize;
+        break;
+      }
       buflen += n;
       lines_read++;
     }
@@ -1281,6 +1463,17 @@ IDXTYPE atoidx( const char *str_to_conv )
 
 #define isspace_ignoretabs(c) ((c)!='\t' && isspace(c))
 
+/* Copy src to dst, stopping at end so the result stays inside the buffer,
+ * and answer the new write point.  strfrmt() assembled its output with
+ * sprintf() and a pointer nothing bounded. */
+static char *strfrmt_append(char *dst, const char *end, const char *src)
+{
+  while (*src && dst < end)
+    *dst++ = *src++;
+  *dst = '\0';
+  return dst;
+}
+
 /*
    strfrmt (String Format) function
    Used by automap/map system
@@ -1297,9 +1490,31 @@ char *strfrmt(char *str, int w, int h, int justify, int hpad, int vpad)
   char *lp = line;
   char *rp = ret;
   char *wp;
+  /* Where a word, a space or a pad may be written to.  line stops five
+   * bytes short of its end to keep room for the longest sequence that
+   * closes a line -- "\tn\r\n" and the terminator -- so the writes that
+   * close one need no bound of their own.  That holds because every other
+   * write through lp below is guarded by this, bar the colour restore,
+   * which runs on a line just reset to empty.  Without the reservation a
+   * full line would lose its newline to the same guards that stop the
+   * overflow, and two lines of the box would run together. */
+  const char *lend = line + sizeof(line) - 5;
+  const char *rend = ret + sizeof(ret) - 1;
   int wlen = 0, llen = 0, lcount = 0;
   char last_color='n';
   bool new_line_started = FALSE;
+
+  /* w is the width of the box, and it drives the padding fills below.  It
+   * arrives as the player's screen width less the width of the map beside
+   * it, and str_and_map() does not clamp CONFIG_MINIMAP_SIZE, so a large
+   * minimap on a forty-column screen makes it negative -- which the
+   * memset() at the foot of this function turned into a size_t of about
+   * eighteen quintillion.  Wider than a line can hold is meaningless too,
+   * and only spins the fills. */
+  if (w < 0)
+    w = 0;
+  if (w > (int)sizeof(line) - 5)
+    w = (int)sizeof(line) - 5;
 
   memset(line, '\0', MAX_INPUT_LENGTH);
   /* Nomalize spaces and newlines */
@@ -1321,18 +1536,22 @@ char *strfrmt(char *str, int w, int h, int justify, int hpad, int vpad)
         /* Start a new line */
         if(hpad)
           for(; llen < w; llen++)
-            *lp++ = ' ';
+            if (lp < lend) *lp++ = ' ';
         *lp++ = '\r';
         *lp++ = '\n';
-        *lp++ = '\0';
-        rp += sprintf(rp, "%s", line);
+        *lp = '\0';
+        rp = strfrmt_append(rp, rend, line);
         llen = 0;
         lcount++;
         lp = line;
       } else if (*sp=='`'||*sp=='$'||*sp=='#') {
         if (sp[1] && (sp[1]==*sp))
           wlen++; /* One printable char here */
-        sp += 2; /* Eat the whole code regardless */
+        /* Eat the whole code, but not the terminator.  A description whose
+         * last character is one of these has nothing after it, and stepping
+         * two would carry the scan below past the end of the string.  redit
+         * takes any text, so that is a builder's typo away. */
+        sp += sp[1] ? 2 : 1;
       } else if (*sp=='\t'&&sp[1]) {
         char MXPcode = sp[1]=='[' ? ']' : sp[1]=='<' ? '>' : '\0';
 	
@@ -1354,14 +1573,13 @@ char *strfrmt(char *str, int w, int h, int justify, int hpad, int vpad)
       /* Start a new line */
       if(hpad)
         for(; llen < w; llen++)
-          *lp++ = ' ';
+          if (lp < lend) *lp++ = ' ';
       *lp++ = '\t';  /* 'normal' color */
       *lp++ = 'n';
       *lp++ = '\r'; /* New line */
       *lp++ = '\n';
-      *lp++ = '\0';
-      sprintf(rp, "%s", line);
-      rp += strlen(line);
+      *lp = '\0';
+      rp = strfrmt_append(rp, rend, line);
       llen = 0;
       lcount++;
       lp = line;
@@ -1373,33 +1591,40 @@ char *strfrmt(char *str, int w, int h, int justify, int hpad, int vpad)
     }
     /* add word to line */
     if (lp!=line && new_line_started!=TRUE) {
-      *lp++ = ' ';
+      if (lp < lend) *lp++ = ' ';
       llen++;
     }
     new_line_started = FALSE;
     llen += wlen ;
-    for( ; wp!=sp ; *lp++ = *wp++);
+    /* wlen counts printable width and this copies bytes, so the two part
+     * company over colour codes -- and a word with no space in it is not
+     * broken at all, whatever its length.  Neither of those is a reason
+     * to write past the end of line. */
+    for( ; wp!=sp && lp<lend ; *lp++ = *wp++);
   }
   /* Copy over the last line */
   if(lp!=line) {
     if(hpad)
       for(; llen < w; llen++)
-        *lp++ = ' ';
+        if (lp < lend) *lp++ = ' ';
     *lp++ = '\r';
     *lp++ = '\n';
-    *lp++ = '\0';
-    sprintf(rp, "%s", line);
-    rp += strlen(line);
+    *lp = '\0';
+    rp = strfrmt_append(rp, rend, line);
     lcount++;
   }
   if(vpad) {
     while(lcount < h) {
       if(hpad) {
-        memset(rp, ' ', w);
-        rp += w;
+        int pad = w < rend - rp ? w : (int)(rend - rp);
+
+        if (pad > 0) {
+          memset(rp, ' ', pad);
+          rp += pad;
+        }
       }
-      *rp++ = '\r';
-      *rp++ = '\n';
+      if (rp < rend) *rp++ = '\r';
+      if (rp < rend) *rp++ = '\n';
       lcount++;
     }
     *rp = '\0';
@@ -1496,9 +1721,14 @@ char *right_trim_whitespace(const char *string)
   char *r = strdup(string);
   if (r != NULL)
   {
-    char *fr = r + strlen(string) - 1;
-    while( (isspace(*fr) || !isprint(*fr) || *fr == 0) && fr >= r) --fr;
-    *++fr = 0;
+    /* Walk back from the NUL, not from the last character: on an empty or
+     * all-blank string the old loop stepped to r[-1] and read it, because
+     * the `fr >= r' guard was the second half of the condition. */
+    char *fr = r + strlen(string);
+    while (fr > r && (isspace((unsigned char) fr[-1]) ||
+                      !isprint((unsigned char) fr[-1])))
+      --fr;
+    *fr = 0;
   }
 
   return r;
@@ -1553,4 +1783,28 @@ void remove_from_string(char *string, const char *to_remove)
         }
     }
     
+}
+
+int apply_happy_hour_exp_bonus(int gain)
+{
+  if (gain > 0 && IS_HAPPYHOUR && IS_HAPPYEXP) {
+    long long total = (long long)gain + ((long long)gain * HAPPY_EXP) / 100;
+    return total > INT_MAX ? INT_MAX : (int)total;
+  }
+  return gain;
+}
+
+int calculate_exp_gain(const struct char_data *ch, int gain)
+{
+  if (!IS_NPC(ch) && (GET_LEVEL(ch) < 1 || GET_LEVEL(ch) >= LVL_IMMORT))
+    return 0;
+
+  if (gain <= 0)
+    return gain;
+
+  gain = apply_happy_hour_exp_bonus(gain);
+  if (!IS_NPC(ch))
+    gain = MIN(MAX(0, CONFIG_MAX_EXP_GAIN), gain);
+
+  return gain;
 }

@@ -77,6 +77,11 @@ struct aq_data {
 #define QST_EXP(i)             (aquest_table[i].exp_reward)
 #define QST_OBJ(i)             (aquest_table[i].obj_reward)
 
+/* quest_types[] is indexed by the quest's type, and a quest whose type has
+ * never been set holds AQ_UNDEFINED (-1) -- which is how every qedit on a
+ * new vnum starts.  Reading quest_types[-1] is the pointer below the array. */
+#define QST_TYPE_NAME(t)       (((t) >= 0 && (t) < NUM_AQ_TYPES) ?                                 quest_types[(t)] : "Undefined")
+
 #define QST_FUNC(i)            (aquest_table[i].func)
 #define QST_PREV(i)            (aquest_table[i].prev_quest)
 #define QST_NEXT(i)            (aquest_table[i].next_quest)
@@ -84,6 +89,7 @@ struct aq_data {
 /* Implemented in quest.c */
 void destroy_quests(void);
 void assign_the_quests(void);
+void assign_quest_command_indices(void);
 void parse_quest(FILE *quest_f, int nr);
 int  count_quests(qst_vnum low, qst_vnum high);
 void list_quests(struct char_data *ch, zone_rnum zone, qst_vnum vmin, qst_vnum vmax);
@@ -91,6 +97,15 @@ void set_quest(struct char_data *ch, qst_rnum rnum);
 void clear_quest(struct char_data *ch);
 void generic_complete_quest(struct char_data *ch);
 void autoquest_trigger_check(struct char_data *ch, struct char_data *vict, struct obj_data *object, int type);
+void check_rescue_on_kill(struct char_data *ch, struct char_data *vict, room_rnum death_room);
+void check_rescue_on_recovery(struct char_data *ch, struct char_data *patient, int old_position);
+struct kill_witnesses;
+struct kill_witnesses *note_kill_witnesses(struct char_data *killer, room_rnum death_room);
+void free_kill_witnesses(struct kill_witnesses *witnesses);
+void credit_kill_mob_stage(const struct kill_witnesses *witnesses, struct char_data *vict);
+void credit_kill_witnesses(struct kill_witnesses *witnesses, struct char_data *vict);
+void begin_rescue_action(void);
+void end_rescue_action(void);
 qst_rnum real_quest(qst_vnum vnum);
 int is_complete(struct char_data *ch, qst_vnum vnum);
 qst_vnum find_quest_by_qmnum(struct char_data *ch, mob_rnum qm, int num);

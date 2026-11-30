@@ -81,6 +81,7 @@ static int shop_producing(struct obj_data *item, int shop_nr);
 static int transaction_amt(char *arg);
 static char *times_message(struct obj_data *obj, char *name, int num);
 static int buy_price(struct obj_data *obj, int shop_nr, struct char_data *keeper, struct char_data *buyer);
+static int shop_purchase_price(struct obj_data *obj, int shop_nr, struct char_data *keeper, struct char_data *buyer);
 static int sell_price(struct obj_data *obj, int shop_nr, struct char_data *keeper, struct char_data *seller);
 static int ok_shop_room(int shop_nr, room_vnum room);
 static int add_to_shop_list(struct shop_buy_data *list, int type, int *len, int *val);
@@ -336,7 +337,7 @@ static int transaction_amt(char *arg)
    * that if we only have one argument, like 'buy 5', buy #5. By Andrey Fidrya */
   buywhat = one_argument(arg, buf);
   if (*buywhat && *buf && is_number(buf)) {
-    strcpy(arg, arg + strlen(buf) + 1);	/* strcpy: OK (always smaller) */
+    memmove(arg, arg + strlen(buf) + 1, strlen(arg + strlen(buf) + 1) + 1);	/* memmove: the copy overlaps */
     return (atoi(buf));
   }
   return (1);
@@ -459,6 +460,15 @@ static int buy_price(struct obj_data *obj, int shop_nr, struct char_data *keeper
 	* (1 + (GET_CHA(keeper) - GET_CHA(buyer)) / (float)70));
 }
 
+/* What the buyer pays: quest items cost their listed value in quest points,
+   everything else costs gold at buy_price(). */
+static int shop_purchase_price(struct obj_data *obj, int shop_nr, struct char_data *keeper, struct char_data *buyer)
+{
+  if (OBJ_FLAGGED(obj, ITEM_QUEST))
+    return (GET_OBJ_COST(obj));
+  return (buy_price(obj, shop_nr, keeper, buyer));
+}
+
 /* When the shopkeeper is buying, we reverse the discount. Also make sure
    we don't buy for more than we sell for, to prevent infinite money-making. */
 static int sell_price(struct obj_data *obj, int shop_nr, struct char_data *keeper, struct char_data *seller)
@@ -503,7 +513,7 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
     return;
 
   if (OBJ_FLAGGED(obj, ITEM_QUEST)) {
-    if (GET_OBJ_COST(obj) > GET_QUESTPOINTS(ch) && !IS_GOD(ch)) {
+    if (shop_purchase_price(obj, shop_nr, keeper, ch) > GET_QUESTPOINTS(ch) && !IS_GOD(ch)) {
       char actbuf[MAX_INPUT_LENGTH];
       snprintf(actbuf, sizeof(actbuf),
         "%s You haven't earned enough quest points for such an item.",
@@ -512,7 +522,7 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
       return;
     }
   } else { /*has the player got enough gold? */
-  if (buy_price(obj, shop_nr, keeper, ch) > GET_GOLD(ch) && !IS_GOD(ch)) {
+  if (shop_purchase_price(obj, shop_nr, keeper, ch) > GET_GOLD(ch) && !IS_GOD(ch)) {
     char actbuf[MAX_INPUT_LENGTH];
 
     snprintf(actbuf, sizeof(actbuf), shop_index[shop_nr].missing_cash2, GET_NAME(ch));
@@ -544,10 +554,12 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
   
   if (OBJ_FLAGGED(obj, ITEM_QUEST)) {
     while (obj &&
-           (GET_QUESTPOINTS(ch) >= GET_OBJ_COST(obj) || IS_GOD(ch))
+           (GET_QUESTPOINTS(ch) >= shop_purchase_price(obj, shop_nr, keeper, ch) || IS_GOD(ch))
     && IS_CARRYING_N(ch) < CAN_CARRY_N(ch)
     && bought < buynum
     && IS_CARRYING_W(ch) + GET_OBJ_WEIGHT(obj) <= CAN_CARRY_W(ch)) {
+      int charged;
+
       bought++;
       /* Test if producing shop ! */
       if (shop_producing(obj, shop_nr)) {
@@ -558,9 +570,10 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
       }
       obj_to_char(obj, ch);
 
-      goldamt += GET_OBJ_COST(obj);
+      charged = shop_purchase_price(obj, shop_nr, keeper, ch);
+      goldamt += charged;
       if (!IS_GOD(ch))
-        GET_QUESTPOINTS(ch) -= GET_OBJ_COST(obj);
+        GET_QUESTPOINTS(ch) -= charged;
 
       last_obj = obj;
       obj = get_purchase_obj(ch, arg, keeper, shop_nr, FALSE);
@@ -568,7 +581,7 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
         break;
     }
   } else {
-  while (obj && (GET_GOLD(ch) >= buy_price(obj, shop_nr, keeper, ch) || IS_GOD(ch))
+  while (obj && (GET_GOLD(ch) >= shop_purchase_price(obj, shop_nr, keeper, ch) || IS_GOD(ch))
 	 && IS_CARRYING_N(ch) < CAN_CARRY_N(ch) && bought < buynum
 	 && IS_CARRYING_W(ch) + GET_OBJ_WEIGHT(obj) <= CAN_CARRY_W(ch)) {
     int charged;
@@ -583,7 +596,7 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
     }
     obj_to_char(obj, ch);
 
-    charged = buy_price(obj, shop_nr, keeper, ch);
+    charged = shop_purchase_price(obj, shop_nr, keeper, ch);
     goldamt += charged;
     if (!IS_GOD(ch))
       decrease_gold(ch, charged);
@@ -600,10 +613,10 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
     if (!obj || !same_obj(last_obj, obj))
       snprintf(buf, sizeof(buf), "%s I only have %d to sell you.", GET_NAME(ch), bought);
     else if (!OBJ_FLAGGED(obj, ITEM_QUEST) &&
-      GET_GOLD(ch) < buy_price(obj, shop_nr, keeper, ch))
+      GET_GOLD(ch) < shop_purchase_price(obj, shop_nr, keeper, ch))
       snprintf(buf, sizeof(buf), "%s You can only afford %d.", GET_NAME(ch), bought);
     else if (OBJ_FLAGGED(obj, ITEM_QUEST) &&
-      GET_QUESTPOINTS(ch) < GET_OBJ_COST(obj))
+      GET_QUESTPOINTS(ch) < shop_purchase_price(obj, shop_nr, keeper, ch))
       snprintf(buf, sizeof(buf), "%s You only had sufficient quest points for %d.",
         GET_NAME(ch), bought);
     else if (IS_CARRYING_N(ch) >= CAN_CARRY_N(ch))
@@ -614,7 +627,7 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
       snprintf(buf, sizeof(buf), "%s Something screwy only gave you %d.", GET_NAME(ch), bought);
     do_tell(keeper, buf, cmd_tell, 0);
   }
-  if (!IS_GOD(ch) && obj && !OBJ_FLAGGED(obj, ITEM_QUEST)) {
+  if (!IS_GOD(ch) && last_obj && !OBJ_FLAGGED(last_obj, ITEM_QUEST)) {
     increase_gold(keeper, goldamt);
     if (SHOP_USES_BANK(shop_nr))
       if (GET_GOLD(keeper) > MAX_OUTSIDE_BANK) {
@@ -625,9 +638,9 @@ static void shopping_buy(char *arg, struct char_data *ch, struct char_data *keep
   strlcpy(tempstr, times_message(ch->carrying, 0, bought), sizeof(tempstr));
 
   snprintf(tempbuf, sizeof(tempbuf), "$n buys %s.", tempstr);
-  act(tempbuf, FALSE, ch, obj, 0, TO_ROOM);
+  act(tempbuf, FALSE, ch, last_obj, 0, TO_ROOM);
 
-  if (obj && OBJ_FLAGGED(obj, ITEM_QUEST))
+  if (last_obj && OBJ_FLAGGED(last_obj, ITEM_QUEST))
     snprintf(tempbuf, sizeof(tempbuf), "%s That has cost you %d quest points.", GET_NAME(ch), goldamt);
   else
     snprintf(tempbuf, sizeof(tempbuf), shop_index[shop_nr].message_buy, GET_NAME(ch), goldamt);
@@ -849,7 +862,12 @@ static char *list_object(struct obj_data *obj, int cnt, int aindex, int shop_nr,
   switch (GET_OBJ_TYPE(obj)) {
   case ITEM_DRINKCON:
     if (GET_OBJ_VAL(obj, 1))
-      snprintf(itemname, sizeof(itemname), "%s of %s", obj->short_description, drinks[GET_OBJ_VAL(obj, 2)]);
+      /* Indexing drinks[] directly, so its "\n" sentinel does not apply --
+       * that is for sprinttype(), which walks to it.  The liquid type has
+       * not been bounded on the way here. */
+      snprintf(itemname, sizeof(itemname), "%s of %s", obj->short_description,
+               drinks[GET_OBJ_VAL(obj, 2) < 0 || GET_OBJ_VAL(obj, 2) >= NUM_LIQ_TYPES ?
+                      LIQ_WATER : GET_OBJ_VAL(obj, 2)]);
     else
       strlcpy(itemname, obj->short_description, sizeof(itemname));
     break;
@@ -868,7 +886,8 @@ static char *list_object(struct obj_data *obj, int cnt, int aindex, int shop_nr,
 
   snprintf(result, sizeof(result), " %2d)  %9s   %-*s %6d%s\r\n",
       aindex, quantity, count_color_chars(itemname)+48, itemname,
-      buy_price(obj, shop_nr, keeper, ch), OBJ_FLAGGED(obj, ITEM_QUEST) ? " qp" : "");
+      shop_purchase_price(obj, shop_nr, keeper, ch),
+      OBJ_FLAGGED(obj, ITEM_QUEST) ? " qp" : "");
 
   return (result);
 }
@@ -892,38 +911,38 @@ static void shopping_list(char *arg, struct char_data *ch, struct char_data *kee
 
   len = strlcpy(buf,   " ##   Available   Item                                               Cost\r\n"
       "----------------------------------------------------------------------------\r\n", sizeof(buf));
-  if (keeper->carrying)
-    for (obj = keeper->carrying; obj; obj = obj->next_content)
-      if (CAN_SEE_OBJ(ch, obj) && GET_OBJ_COST(obj) > 0) {
-	if (!last_obj) {
-	  last_obj = obj;
-	  cnt = 1;
-	} else if (same_obj(last_obj, obj))
-	  cnt++;
-	else {
-	  lindex++;
-	  if (!*name || isname(name, last_obj->name)) {
-	    strncat(buf, list_object(last_obj, cnt, lindex, shop_nr, keeper, ch), sizeof(buf) - len - 1);	/* strncat: OK */
-            len = strlen(buf);
-            if (len + 1 >= sizeof(buf))
-              break;
-            found = TRUE;
-            if (OBJ_FLAGGED(last_obj, ITEM_QUEST))
-              has_quest = TRUE;
-	  }
-	  cnt = 1;
-	  last_obj = obj;
-	}
+  /* Identical items are listed once, with a count.  A group is shown when the
+   * next different item, or the end of the inventory, closes it. */
+  for (obj = keeper->carrying; ; obj = obj->next_content) {
+    if (obj && (!CAN_SEE_OBJ(ch, obj) || GET_OBJ_COST(obj) <= 0))
+      continue;
+    if (obj && last_obj && same_obj(last_obj, obj)) {
+      cnt++;
+      continue;
+    }
+    if (last_obj) {
+      lindex++;
+      if (!*name || isname(name, last_obj->name)) {
+        strncat(buf, list_object(last_obj, cnt, lindex, shop_nr, keeper, ch), sizeof(buf) - len - 1);	/* strncat: OK */
+        len = strlen(buf);
+        found = TRUE;
+        if (OBJ_FLAGGED(last_obj, ITEM_QUEST))
+          has_quest = TRUE;
+        if (len + 1 >= sizeof(buf))
+          break;
       }
-  lindex++;
+    }
+    if (!obj)
+      break;
+    last_obj = obj;
+    cnt = 1;
+  }
+
   if (!last_obj)	/* we actually have nothing in our list for sale, period */
     send_to_char(ch, "Currently, there is nothing for sale.\r\n");
-  else if (*name && !found)	/* nothing the char was looking for was found */
+  else if (!found)
     send_to_char(ch, "Presently, none of those are for sale.\r\n");
   else {
-    if (!*name || isname(name, last_obj->name))	/* show last obj */
-      if (len < sizeof(buf))
-        strncat(buf, list_object(last_obj, cnt, lindex, shop_nr, keeper, ch), sizeof(buf) - len - 1);	/* strncat: OK */
     page_string(ch->desc, buf, TRUE);
     if (has_quest)
       send_to_char(ch, "Items flagged \"qp\" require quest points to purchase.\r\n");
@@ -1027,6 +1046,20 @@ static int add_to_shop_list(struct shop_buy_data *list, int type, int *len, int 
     if (*len < MAX_SHOP_OBJ) {
       if (type == LIST_PRODUCE)
 	*val = real_object(*val);
+      else if (type == LIST_TRADE && (*val < 0 || *val >= NUM_ITEM_TYPES)) {
+	/* A trade entry names an item type, but both readers fall through to a
+	 * bare %d when the line does not match one of the names, so a .shp file
+	 * can put any number here -- a negative one included: read_type_list()
+	 * hands the terminating value to this function before it tests it, and
+	 * the old-format reader never tests it at all.  list_detailed_shop() and
+	 * sedit's trade menu then index item_types[] with it, and with unsigned
+	 * NOTHING a negative type reads before the table rather than past it.
+	 * Drop the entry rather than keep a
+	 * type nothing can be: NOTHING is what the loop below already does with
+	 * a value it cannot use. */
+	log("SYSERR: Shop file lists unknown item type %d, dropping it.", *val);
+	*val = NOTHING;
+      }
       if (*val != NOTHING) {
 	BUY_TYPE(list[*len]) = *val;
 	BUY_WORD(list[(*len)++]) = NULL;
@@ -1052,7 +1085,7 @@ static void read_line(FILE *shop_f, const char *string, void *data)
 {
   char buf[READ_SIZE];
 
-  if (!get_line(shop_f, buf) || sscanf(buf, string, data) != 1) {
+  if (!get_line(shop_f, buf, sizeof(buf)) || sscanf(buf, string, data) != 1) {
     log("SYSERR: Error in shop #%d, near '%s' with '%s'", SHOP_NUM(top_shop), buf, string);
     exit(1);
   }
@@ -1089,6 +1122,8 @@ static int read_type_list(FILE *shop_f, struct shop_buy_data *list,
     return (read_list(shop_f, list, 0, max, LIST_TRADE));
 
   do {
+    int prev_len;
+
     if (fgets(buf, sizeof(buf), shop_f) == NULL) {
       if (feof(shop_f))
         log("SYSERR: unexpected end of file reading shop file type list.");
@@ -1096,10 +1131,11 @@ static int read_type_list(FILE *shop_f, struct shop_buy_data *list,
         log("SYSERR: error reading reading shop file type list: %s", strerror(errno));
       else
         log("SYSERR: error reading reading shop file type list.");
+      break;
     }
     if ((ptr = strchr(buf, ';')) != NULL)
       *ptr = '\0';
-    else
+    else if (*buf)
       *(END_OF(buf) - 1) = '\0';
 
     num = -1;
@@ -1115,17 +1151,24 @@ static int read_type_list(FILE *shop_f, struct shop_buy_data *list,
     ptr = buf;
     if (num == -1) {
       sscanf(buf, "%d", &num);
-      while (!isdigit(*ptr))
+      while (*ptr && !isdigit((unsigned char)*ptr))
 	ptr++;
-      while (isdigit(*ptr))
+      while (isdigit((unsigned char)*ptr))
 	ptr++;
     }
-    while (isspace(*ptr))
+    while (isspace((unsigned char)*ptr))
       ptr++;
-    while (isspace(*(END_OF(ptr) - 1)))
+    while (*ptr && isspace((unsigned char)*(END_OF(ptr) - 1)))
       *(END_OF(ptr) - 1) = '\0';
+    /* The -1 terminator is not an entry.  It used to be handed to
+     * add_to_shop_list() regardless, which with unsigned NOTHING stored it
+     * as a trade type of -1; add_to_shop_list() now rejects a negative
+     * type, so stop here instead of logging the terminator as an error. */
+    if (num < 0)
+      break;
+    prev_len = len;
     error += add_to_shop_list(list, LIST_TRADE, &len, &num);
-    if (*ptr)
+    if (*ptr && len > prev_len)
       BUY_WORD(list[len - 1]) = strdup(ptr);
   } while (num >= 0);
   return (end_read_list(list, len, error));
@@ -1163,8 +1206,14 @@ static char *read_shop_message(int mnum, room_vnum shr, FILE *shop_f, const char
   }
 
   if (err) {
+    /* Every caller stores this straight into shop_index[] and every
+     * consumer hands it to snprintf() as the FORMAT, so returning NULL
+     * turns a rejected message into a crash the first time a player
+     * reaches it.  Give back a message carrying no specifiers at all, so
+     * the arguments the callers pass are simply unused and no consumer can
+     * be left reading a vararg that is not there. */
     free(tbuf);
-    return (NULL);
+    return (strdup("Something is wrong with this shop's messages."));
   }
   return (tbuf);
 }
@@ -1240,15 +1289,25 @@ void boot_the_shops(FILE *shop_f, char *filename, int rec_count)
   }
 }
 
-void assign_the_shopkeepers(void)
+/* The merged command table is rebuilt from scratch whenever a social is
+ * added or removed, and every index into it moves with it. The values
+ * below are indices into that table, handed straight to do_action(), so
+ * they have to be taken again each time it is rebuilt rather than once at
+ * boot. create_command_list() calls this; see the note there. */
+void assign_shop_command_indices(void)
 {
-  int cindex;
-
   cmd_say = find_command("say");
   cmd_tell = find_command("tell");
   cmd_emote = find_command("emote");
   cmd_slap = find_command("slap");
   cmd_puke = find_command("puke");
+}
+
+void assign_the_shopkeepers(void)
+{
+  int cindex;
+
+  assign_shop_command_indices();
 
   for (cindex = 0; cindex <= top_shop; cindex++) {
     if (SHOP_KEEPER(cindex) == NOBODY)
@@ -1376,7 +1435,7 @@ static void list_detailed_shop(struct char_data *ch, int shop_nr)
     column += linelen;
   }
   if (!sindex)
-    send_to_char(ch, "Rooms:      None!");
+    send_to_char(ch, "None!");
 
   send_to_char(ch, "\r\nShopkeeper: ");
   if (SHOP_KEEPER(shop_nr) != NOBODY) {
@@ -1399,7 +1458,7 @@ static void list_detailed_shop(struct char_data *ch, int shop_nr)
     int linelen;
 
     if (!IS_SET(flag, SHOP_TRADE_WITH(shop_nr))){
-      if (sindex) {
+      if (found) {
         send_to_char(ch, ", ");
         column += 2;
       }
@@ -1445,7 +1504,7 @@ static void list_detailed_shop(struct char_data *ch, int shop_nr)
     column += linelen;
   }
   if (!sindex)
-    send_to_char(ch, "Produces:   Nothing!");
+    send_to_char(ch, "Nothing!");
 
   send_to_char(ch, "\r\nBuys:       ");
   column = 12;	/* ^^^ strlen ^^^ */
@@ -1475,7 +1534,7 @@ static void list_detailed_shop(struct char_data *ch, int shop_nr)
     column += linelen;
   }
   if (!sindex)
-    send_to_char(ch, "Buys:       Nothing!");
+    send_to_char(ch, "Nothing!");
 
   send_to_char(ch, "\r\nBuy at:     [%4.2f], Sell at: [%4.2f], Open: [%d-%d, %d-%d]\r\n",
 	SHOP_SELLPROFIT(shop_nr), SHOP_BUYPROFIT(shop_nr), SHOP_OPEN1(shop_nr),
@@ -1581,10 +1640,11 @@ bool shopping_identify(char *arg, struct char_data *ch, struct char_data *keeper
   send_to_char(ch, "Name: %s\r\n", (obj->short_description) ? obj->short_description : "<None>");
   sprinttype(GET_OBJ_TYPE(obj), item_types, buf, sizeof(buf));
   send_to_char(ch, "Type: %s\r\n", buf);
-  send_to_char(ch, "Weight: %d, Cost to Sell: %s%d%s, Cost to Buy: %s%d%s\r\n",
+  send_to_char(ch, "Weight: %d, Cost to Sell: %s%d%s, Cost to Buy: %s%d%s%s\r\n",
 		GET_OBJ_WEIGHT(obj),
 		QYEL, sell_price(obj, shop_nr, keeper, ch), QNRM,
-		QYEL, buy_price(obj, shop_nr, keeper, ch), QNRM);
+		QYEL, shop_purchase_price(obj, shop_nr, keeper, ch), QNRM,
+		OBJ_FLAGGED(obj, ITEM_QUEST) ? " qp" : "");
 		
   sprintbitarray(GET_OBJ_WEAR(obj), wear_bits, TW_ARRAY_MAX, buf);
   send_to_char(ch, "Can be worn on: %s\r\n", buf);

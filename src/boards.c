@@ -39,6 +39,7 @@
 #include "handler.h"
 #include "improved-edit.h"
 #include "modify.h"
+#include "genolc.h"
 
 /* Board appearance order. */
 #define	NEWEST_AT_TOP	FALSE
@@ -67,6 +68,9 @@ static int find_board(struct char_data *ch);
 static void init_boards(void);
 static void board_reset_board(int board_type);
 static void board_clear_board(int board_type);
+static void board_load_failed(int board_type, FILE *fl);
+static int board_msg_is_in_progress(int slot_num);
+static void board_delete_msg(int board_type, int ind);
 
 static int find_slot(void)
 {
@@ -182,20 +186,25 @@ int board_write_message(int board_type, struct char_data *ch, char *arg, struct 
     send_to_char(ch, "The board is full.\r\n");
     return (1);
   }
-  if ((NEW_MSG_INDEX(board_type).slot_num = find_slot()) == -1) {
-    send_to_char(ch, "The board is malfunctioning - sorry.\r\n");
-    log("SYSERR: Board: failed to find empty slot on write.");
-    return (1);
-  }
-  /* skip blanks */
+
+  /* Validate the headline before claiming a storage slot: find_slot() marks
+   * the slot taken as a side effect, and slots are only released through a
+   * committed msg_index entry. */
   skip_spaces(&arg);
   delete_doubledollar(arg);
 
   /* JE Truncate headline at 80 chars if it's longer than that. */
-  arg[80] = '\0';
+  if (strlen(arg) > 80)
+    arg[80] = '\0';
 
   if (!*arg) {
     send_to_char(ch, "We must have a headline!\r\n");
+    return (1);
+  }
+
+  if ((NEW_MSG_INDEX(board_type).slot_num = find_slot()) == -1) {
+    send_to_char(ch, "The board is malfunctioning - sorry.\r\n");
+    log("SYSERR: Board: failed to find empty slot on write.");
     return (1);
   }
   ct = time(0);
@@ -333,11 +342,54 @@ int board_display_msg(int board_type, struct char_data *ch, char *arg, struct ob
   return (1);
 }
 
+static int board_msg_is_in_progress(int slot_num)
+{
+  struct descriptor_data *d;
+
+  if (slot_num < 0 || slot_num >= INDEX_SIZE)
+    return (0);
+
+  for (d = descriptor_list; d; d = d->next)
+    if (d->str == &(msg_storage[slot_num]))
+      return (1);
+
+  return (0);
+}
+
+static void board_delete_msg(int board_type, int ind)
+{
+  int slot_num = MSG_SLOTNUM(board_type, ind);
+
+  if (slot_num >= 0 && slot_num < INDEX_SIZE) {
+    if (msg_storage[slot_num])
+      free(msg_storage[slot_num]);
+    msg_storage[slot_num] = NULL;
+    msg_storage_taken[slot_num] = 0;
+  }
+  if (MSG_HEADING(board_type, ind))
+    free(MSG_HEADING(board_type, ind));
+
+  for (; ind < num_of_msgs[board_type] - 1; ind++) {
+    MSG_HEADING(board_type, ind) = MSG_HEADING(board_type, ind + 1);
+    MSG_SLOTNUM(board_type, ind) = MSG_SLOTNUM(board_type, ind + 1);
+    MSG_LEVEL(board_type, ind) = MSG_LEVEL(board_type, ind + 1);
+  }
+
+  /* The shift leaves the entry the last message moved out of still
+   * holding that message's heading and slot.  Nothing reads it again --
+   * num_of_msgs no longer counts it -- but board_clear_board() walks
+   * every entry there is and skips only slot -1, so at shutdown it
+   * freed the heading a second time. */
+  memset((char *)&(msg_index[board_type][ind]), 0, sizeof(struct board_msginfo));
+  msg_index[board_type][ind].slot_num = -1;
+
+  num_of_msgs[board_type]--;
+}
+
 int board_remove_msg(int board_type, struct char_data *ch, char *arg, struct obj_data *board)
 {
   int ind, msg, slot_num;
   char number[MAX_INPUT_LENGTH], buf[MAX_INPUT_LENGTH];
-  struct descriptor_data *d;
 
   one_argument(arg, number);
 
@@ -379,24 +431,11 @@ int board_remove_msg(int board_type, struct char_data *ch, char *arg, struct obj
     log("SYSERR: The board is seriously screwed up. (Room #%d)", GET_ROOM_VNUM(IN_ROOM(ch)));
     return (1);
   }
-  for (d = descriptor_list; d; d = d->next)
-    if (STATE(d) == CON_PLAYING && d->str == &(msg_storage[slot_num])) {
-      send_to_char(ch, "At least wait until the author is finished before removing it!\r\n");
-      return (1);
-    }
-  if (msg_storage[slot_num])
-    free(msg_storage[slot_num]);
-  msg_storage[slot_num] = 0;
-  msg_storage_taken[slot_num] = 0;
-  if (MSG_HEADING(board_type, ind))
-    free(MSG_HEADING(board_type, ind));
-
-  for (; ind < num_of_msgs[board_type] - 1; ind++) {
-    MSG_HEADING(board_type, ind) = MSG_HEADING(board_type, ind + 1);
-    MSG_SLOTNUM(board_type, ind) = MSG_SLOTNUM(board_type, ind + 1);
-    MSG_LEVEL(board_type, ind) = MSG_LEVEL(board_type, ind + 1);
+  if (board_msg_is_in_progress(slot_num)) {
+    send_to_char(ch, "At least wait until the author is finished before removing it!\r\n");
+    return (1);
   }
-  num_of_msgs[board_type]--;
+  board_delete_msg(board_type, ind);
 
   send_to_char(ch, "Message removed.\r\n");
   snprintf(buf, sizeof(buf), "$n just removed message %d.", msg);
@@ -406,75 +445,174 @@ int board_remove_msg(int board_type, struct char_data *ch, char *arg, struct obj
   return (1);
 }
 
+/* Cancel an in-progress board post identified by the descriptor's d->str
+ * pointer (&msg_storage[slot_num]), releasing its slot and removing the
+ * index entry. Returns 1 if a matching post was found and removed, 0 otherwise. */
+int board_abort_write(int board_type, char **writeto)
+{
+  int ind, slot_num;
+
+  if (board_type < 0 || board_type >= NUM_OF_BOARDS || !writeto)
+    return (0);
+
+  for (ind = 0; ind < num_of_msgs[board_type]; ind++) {
+    slot_num = MSG_SLOTNUM(board_type, ind);
+    if (slot_num >= 0 && slot_num < INDEX_SIZE &&
+        &(msg_storage[slot_num]) == writeto) {
+      board_delete_msg(board_type, ind);
+      return (1);
+    }
+  }
+
+  return (0);
+}
+
+/* Write to a sibling .tmp file and replace the live board file only after
+ * writes, flush, and close succeed. Ownership and permissions follow the
+ * process umask, like the rest of the game's savers. */
 void board_save_board(int board_type)
 {
+  const char *filename = FILENAME(board_type);
+  char tempfile[sizeof(FILENAME(board_type)) + sizeof(".tmp")];
   FILE *fl;
-  int i;
-  char *tmp1, *tmp2 = NULL;
+  int i, saved_msgs = 0, result, saved_errno = 0;
 
-  if (!num_of_msgs[board_type]) {
-    remove(FILENAME(board_type));
+  for (i = 0; i < num_of_msgs[board_type]; i++)
+    if (!board_msg_is_in_progress(MSG_SLOTNUM(board_type, i)))
+      saved_msgs++;
+
+  if (!saved_msgs) {
+    if (remove(filename) != 0 && errno != ENOENT)
+      log("SYSERR: Unable to remove empty board file %s: %s", filename, strerror(errno));
     return;
   }
-  if (!(fl = fopen(FILENAME(board_type), "wb"))) {
-    perror("SYSERR: Error writing board");
+  snprintf(tempfile, sizeof(tempfile), "%s.tmp", filename);
+  if (!(fl = fopen(tempfile, "wb"))) {
+    log("SYSERR: Unable to open temporary board file %s: %s", tempfile, strerror(errno));
     return;
   }
-  fwrite(&(num_of_msgs[board_type]), sizeof(int), 1, fl);
+  errno = 0;
+  result = fwrite(&saved_msgs, sizeof(saved_msgs), 1, fl) == 1;
+  if (!result)
+    saved_errno = errno;
 
-  for (i = 0; i < num_of_msgs[board_type]; i++) {
-    if ((tmp1 = MSG_HEADING(board_type, i)) != NULL)
-      msg_index[board_type][i].heading_len = strlen(tmp1) + 1;
-    else
-      msg_index[board_type][i].heading_len = 0;
+  for (i = 0; result && i < num_of_msgs[board_type]; i++) {
+    struct board_msginfo *message = &msg_index[board_type][i];
+    const char *heading = message->heading;
+    const char *body = NULL;
 
-    if (MSG_SLOTNUM(board_type, i) < 0 ||
-	MSG_SLOTNUM(board_type, i) >= INDEX_SIZE ||
-	(!(tmp2 = msg_storage[MSG_SLOTNUM(board_type, i)])))
-      msg_index[board_type][i].message_len = 0;
-    else
-      msg_index[board_type][i].message_len = strlen(tmp2) + 1;
+    if (board_msg_is_in_progress(message->slot_num))
+      continue;
 
-    fwrite(&(msg_index[board_type][i]), sizeof(struct board_msginfo), 1, fl);
-    if (tmp1)
-      fwrite(tmp1, sizeof(char), msg_index[board_type][i].heading_len, fl);
-    if (tmp2)
-      fwrite(tmp2, sizeof(char), msg_index[board_type][i].message_len, fl);
+    if (message->slot_num >= 0 && message->slot_num < INDEX_SIZE)
+      body = msg_storage[message->slot_num];
+    message->heading_len = heading ? strlen(heading) + 1 : 0;
+    message->message_len = body ? strlen(body) + 1 : 0;
+
+    result = fwrite(message, sizeof(*message), 1, fl) == 1 &&
+        (!heading || fwrite(heading, message->heading_len, 1, fl) == 1) &&
+        (!body || fwrite(body, message->message_len, 1, fl) == 1);
+    if (!result)
+      saved_errno = errno;
   }
+
+  if (result && fflush(fl) == EOF) {
+    saved_errno = errno;
+    result = FALSE;
+  } else if (result && ferror(fl)) {
+    result = FALSE;
+  }
+  if (fclose(fl) == EOF) {
+    if (result)
+      saved_errno = errno;
+    result = FALSE;
+  }
+  if (!result) {
+    if (saved_errno)
+      log("SYSERR: Unable to write board file %s: %s", tempfile, strerror(saved_errno));
+    else
+      log("SYSERR: Unable to write board file %s.", tempfile);
+    remove(tempfile);
+    return;
+  }
+  if (!genolc_install_file(tempfile, filename)) {
+    log("SYSERR: Unable to replace board file %s: %s", filename, strerror(errno));
+    remove(tempfile);
+  }
+}
+
+/* A board file that cannot be read through to the end cannot be trusted at
+ * all: the index says where every later message begins, so one short read
+ * leaves the rest of the file meaningless.  Say what went wrong, close the
+ * file and throw the board away. */
+static void board_load_failed(int board_type, FILE *fl)
+{
+  if (feof(fl))
+    log("SYSERR: Unexpected EOF encountered in board file %d! Resetting.", board_type);
+  else if (ferror(fl))
+    log("SYSERR: Error reading board file %d: %s. Resetting.", board_type, strerror(errno));
+  else
+    log("SYSERR: Error reading board file %d. Resetting.", board_type);
 
   fclose(fl);
+  board_reset_board(board_type);
 }
 
 void board_load_board(int board_type)
 {
   FILE *fl;
-  int i, len1, len2;
+  int i, count, len1, len2;
   char *tmp1, *tmp2;
+  struct board_msginfo rec;
 
   if (!(fl = fopen(FILENAME(board_type), "rb"))) {
     if (errno != ENOENT)
       perror("SYSERR: Error reading board");
     return;
   }
-  if (fread(&(num_of_msgs[board_type]), sizeof(int), 1, fl) != 1)
+  /* Read into locals throughout.  fread() still writes the bytes it did
+   * manage to read when it comes up short, so reading straight into the
+   * live count or the live index puts however much of the file was there
+   * into them -- and every failure below hands the index to
+   * board_clear_board() to free and to index msg_storage[] with. */
+  if (fread(&count, sizeof(int), 1, fl) != 1) {
+    board_load_failed(board_type, fl);
     return;
-  if (num_of_msgs[board_type] < 1 || num_of_msgs[board_type] > MAX_BOARD_MESSAGES) {
+  }
+  if (count < 1 || count > MAX_BOARD_MESSAGES) {
     log("SYSERR: Board file %d corrupt.  Resetting.", board_type);
+    fclose(fl);
     board_reset_board(board_type);
     return;
   }
+  num_of_msgs[board_type] = count;
   for (i = 0; i < num_of_msgs[board_type]; i++) {
-    if (fread(&(msg_index[board_type][i]), sizeof(struct board_msginfo), 1, fl) != 1) {
-      if (feof(fl))
-        log("SYSERR: Unexpected EOF encountered in board file %d! Resetting.", board_type);
-      else if (ferror(fl))
-        log("SYSERR: Error reading board file %d: %s. Resetting.", board_type, strerror(errno));
-      else
-        log("SYSERR: Error reading board file %d. Resetting.", board_type);
-      board_reset_board(board_type);
+    if (fread(&rec, sizeof(struct board_msginfo), 1, fl) != 1) {
+      board_load_failed(board_type, fl);
+      return;
     }
-    if ((len1 = msg_index[board_type][i].heading_len) <= 0) {
+
+    /* board_save_board() writes the index record out whole, so the file
+     * carries the heading pointer and the slot number of the process that
+     * saved it -- a heap address from a run that has since exited, and a
+     * slot belonging to whatever was loaded then.  Take only the three
+     * fields that still mean something, and leave the heading and the slot
+     * as init_boards() left them: none, and -1.  They are set below. */
+    MSG_LEVEL(board_type, i) = rec.level;
+    msg_index[board_type][i].heading_len = rec.heading_len;
+    msg_index[board_type][i].message_len = rec.message_len;
+
+    /* Both lengths come out of the file, and CREATE() aborts the process
+     * when an allocation fails, so a damaged length must not reach it.
+     * board_write_message() builds a heading in a MAX_INPUT_LENGTH buffer
+     * and the editor caps a body at MAX_MESSAGE_LENGTH, so nothing this
+     * MUD wrote can be longer than these. */
+    len1 = msg_index[board_type][i].heading_len;
+    len2 = msg_index[board_type][i].message_len;
+    if (len1 <= 0 || len1 > MAX_INPUT_LENGTH ||
+        len2 < 0  || len2 > MAX_MESSAGE_LENGTH) {
       log("SYSERR: Board file %d corrupt!  Resetting.", board_type);
+      fclose(fl);
       board_reset_board(board_type);
       return;
     }
@@ -482,33 +620,43 @@ void board_load_board(int board_type)
     CREATE(tmp1, char, len1);
 
     if (fread(tmp1, sizeof(char), len1, fl) != len1) {
-      if (feof(fl))
-        log("SYSERR: Unexpected EOF encountered in board file %d! Resetting.", board_type);
-      else if (ferror(fl))
-        log("SYSERR: Error reading board file %d: %s. Resetting.", board_type, strerror(errno));
-      else
-        log("SYSERR: Error reading board file %d. Resetting.", board_type);
-      board_reset_board(board_type);
+      free(tmp1);
+      board_load_failed(board_type, fl);
+      return;
     }
 
-    MSG_HEADING(board_type, i) = tmp1;
-
+    /* The heading goes into the index only once there is a slot to hang it
+     * on.  Stored first, it belonged to an entry board_clear_board() skips
+     * -- the slot is still -1 there -- so the reset below would walk past
+     * it. */
     if ((MSG_SLOTNUM(board_type, i) = find_slot()) == -1) {
       log("SYSERR: Out of slots booting board %d!  Resetting...", board_type);
+      free(tmp1);
+      fclose(fl);
       board_reset_board(board_type);
       return;
     }
-    if ((len2 = msg_index[board_type][i].message_len) > 0) {
+    /* board_save_board() writes strlen() + 1 bytes for each of these, so
+     * on any file this MUD wrote the last byte is already the terminator
+     * and the buffer is a string.  One damaged in place need not be, and
+     * board_show_board() prints the heading with %s. */
+    tmp1[len1 - 1] = '\0';
+
+    MSG_HEADING(board_type, i) = tmp1;
+    if (len2 > 0) {
       CREATE(tmp2, char, len2);
       if (fread(tmp2, sizeof(char), len2, fl) != sizeof(char) * len2) {
-        if (feof(fl))
-          log("SYSERR: Unexpected EOF encountered in board file %d! Resetting.", board_type);
-        else if (ferror(fl))
-          log("SYSERR: Error reading board file %d: %s. Resetting.", board_type, strerror(errno));
-        else
-          log("SYSERR: Error reading board file %d. Resetting.", board_type);
-        board_reset_board(board_type);
+        free(tmp2);
+        board_load_failed(board_type, fl);
+        return;
       }
+
+      /* The body has to be a string for the same reason and two more:
+       * board_display_msg() prints it with %s, and board_save_board()
+       * takes strlen() of it to size the record and then writes that many
+       * bytes -- so an over-read here is not only shown to the reader, it
+       * is written back into the board file by the next post. */
+      tmp2[len2 - 1] = '\0';
 
       msg_storage[MSG_SLOTNUM(board_type, i)] = tmp2;
     } else
@@ -533,13 +681,28 @@ void board_clear_board(int board_type)
   int i;
 
   for (i = 0; i < MAX_BOARD_MESSAGES; i++) {
-    if (MSG_SLOTNUM(board_type, i) == -1)
+    int slot = MSG_SLOTNUM(board_type, i);
+
+    if (slot == -1)
       continue; /* don't try to free non-existant slots */
     if (MSG_HEADING(board_type, i))
       free(MSG_HEADING(board_type, i));
-    if (msg_storage[MSG_SLOTNUM(board_type, i)])
-      free(msg_storage[MSG_SLOTNUM(board_type, i)]);
-    msg_storage_taken[MSG_SLOTNUM(board_type, i)] = 0;
+    /* Defence in depth, not a live fault: with the record no longer read
+     * out of the file, the number here can only be -1 or something
+     * find_slot() returned.  board_display_msg() and board_remove_msg()
+     * both bound it anyway before using it as an index, and this is the
+     * one place left that did not. */
+    if (slot >= 0 && slot < INDEX_SIZE) {
+      if (msg_storage[slot])
+        free(msg_storage[slot]);
+      /* find_slot() hands a released slot straight back out, and the
+       * string editor appends to whatever the slot already points at, so
+       * the pointer has to be released with it.  board_remove_msg() has
+       * always cleared both; this cleared only the one, and the first
+       * message written after a reset built on freed memory. */
+      msg_storage[slot] = NULL;
+      msg_storage_taken[slot] = 0;
+    }
     memset((char *)&(msg_index[board_type][i]),0,sizeof(struct board_msginfo));
     msg_index[board_type][i].slot_num = -1;
   }

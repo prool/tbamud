@@ -362,6 +362,7 @@
 
 /* object-related defines */
 /* Item types: used by obj_data.obj_flags.type_flag */
+#define ITEM_UNDEFINED  0		/**< No type, or one we do not know	*/
 #define ITEM_LIGHT      1		/**< Item is a light source	*/
 #define ITEM_SCROLL     2		/**< Item is a scroll		*/
 #define ITEM_WAND       3		/**< Item is a wand		*/
@@ -624,7 +625,9 @@ typedef unsigned char ubyte;        /**< 1 byte; vals = 0 to 255 */
 typedef signed short int sh_int;    /**< 2 bytes; vals = -32,768 to 32,767 */
 typedef unsigned short int ush_int; /**< 2 bytes; vals = 0 to 65,535 */
 #if !defined(__cplusplus)	/* Anyone know a portable method? */
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
 typedef char bool; /**< Technically 1 signed byte; vals should only = TRUE or FALSE. */
+#endif /* C23 and later provide bool as a keyword. */
 #endif
 
 #if !defined(CIRCLE_WINDOWS) || defined(LCC_WIN32)	/* Hm, sysdep.h? */
@@ -930,6 +933,8 @@ struct char_special_data
   struct char_data *next_in_furniture; /**< Next person sitting, else NULL */
 
   byte position; /**< Standing, fighting, sleeping, etc. */
+  bool lethal_hit_pending; /**< A lethal hit is still running combat messages. */
+  bool death_in_progress; /**< Death processing has started and extraction is still pending. */
 
   int carry_weight; /**< Carried weight */
   byte carry_items; /**< Number of items carried */
@@ -989,6 +994,9 @@ struct mob_special_data
   byte default_pos;   /**< Default position (standing, sleeping, etc.) */
   byte damnodice;     /**< The number of dice to roll for damage */
   byte damsizedice;   /**< The size of each die rolled for damage. */
+  bool fought_as_player_pet;  /**< Was a player's pet in this fight. Cleared once conscious and out of combat. */
+  bool died_as_player_pet;    /**< Retains pet status until deferred extraction. */
+  int innate_aff[AF_ARRAY_MAX]; /**< AFF flags this mob was created with */
 };
 
 /** An affect structure. */
@@ -1086,6 +1094,8 @@ struct descriptor_data
   int showstr_page;         /**< which page are we currently showing?	*/
   char **str;               /**< for the modify-str system		*/
   char *backstr;            /**< backup string for modify-str system	*/
+  char *note_buf;           /**< draft buffer while writing a paper note */
+  struct obj_data *note_obj;/**< target note object for note_buf         */
   size_t max_str;           /**< maximum size of string in modify-str	*/
   long mail_to;             /**< name for mail system			*/
   int has_prompt;           /**< is the user at a prompt?             */
@@ -1105,6 +1115,8 @@ struct descriptor_data
   struct descriptor_data *snoop_by; /**< And who is snooping this char	*/
   struct descriptor_data *next;     /**< link to next descriptor		*/
   struct oasis_olc_data *olc;       /**< OLC info */
+  zone_vnum zdelete_zone;   /**< zone zdelete reported, awaiting confirmation */
+  int zdelete_armed;        /**< and whether that report is still standing */
   protocol_t *pProtocol;    /**< Kavir plugin */
   
   struct list_data * events;

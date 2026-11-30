@@ -25,8 +25,21 @@
 #include "dg_scripts.h"
 
 /* Local, filescope function prototypes */
-/* Utility function for buildwalk */
+/* Utility functions for dig and buildwalk */
+static struct descriptor_data *find_room_editor(room_vnum vnum);
 static room_vnum redit_find_new_vnum(zone_rnum zone);
+
+/* Return the descriptor currently editing room vnum in redit, if any. */
+static struct descriptor_data *find_room_editor(room_vnum vnum)
+{
+  struct descriptor_data *dsc;
+
+  for (dsc = descriptor_list; dsc; dsc = dsc->next) {
+    if (STATE(dsc) == CON_REDIT && dsc->olc && OLC_NUM(dsc) == vnum)
+      return dsc;
+  }
+  return NULL;
+}
 
 
 /***********************************************************
@@ -143,6 +156,10 @@ ACMD(do_oasis_copy)
   (*oasis_copy_info[i].setup_existing)(d, src_rnum);
   (*oasis_copy_info[i].save_func)(d);
 
+  mudlog(CMP, MAX(LVL_BUILDER, GET_INVIS_LEV(ch)), TRUE,
+    "OLC: %s copies %s %d to %d", GET_NAME(ch), oasis_copy_info[i].text,
+    src_vnum, dst_vnum);
+
   /* Currently CLEANUP_ALL should be used for everything. */
   cleanup_olc(d, CLEANUP_ALL);
   send_to_char(ch, "Done.\r\n");
@@ -157,6 +174,7 @@ ACMD(do_dig)
   zone_rnum zone;
   int dir = 0, rawvnum;
   struct descriptor_data *d = ch->desc; /* will save us some typing */
+  struct descriptor_data *editor;
 
   /* Grab the room's name (if available). */
   new_room_name = two_arguments(argument, sdir, sroom);
@@ -185,6 +203,13 @@ ACMD(do_dig)
   /* Make sure that the builder has access to the zone he's in. */
   if ((zone == NOWHERE) || !can_edit_zone(ch, zone)) {
     send_to_char(ch, "You do not have permission to edit this zone.\r\n");
+    return;
+  }
+  /* Don't mutate a room another builder currently has open in redit. */
+  if ((editor = find_room_editor(world[IN_ROOM(ch)].number)) != NULL) {
+    send_to_char(ch, "This room (#%d) is currently being edited by %s.\r\n",
+                 world[IN_ROOM(ch)].number,
+                 editor->character ? PERS(editor->character, ch) : "someone");
     return;
   }
   /* Lets not allow digging to limbo. After all, it'd just get us more errors 
@@ -227,6 +252,12 @@ ACMD(do_dig)
     send_to_char(ch, "You do not have permission to edit room #%d.\r\n", rvnum);
     return;
   }
+  /* Don't create or link a room another builder currently has open in redit. */
+  if ((editor = find_room_editor(rvnum)) != NULL) {
+    send_to_char(ch, "The target room (#%d) is currently being edited by %s.\r\n",
+                 rvnum, editor->character ? PERS(editor->character, ch) : "someone");
+    return;
+  }
   /* Now we know the builder is allowed to make the link. */
   /* If the room doesn't exist, create it.*/
   if (rrnum == NOWHERE) {
@@ -259,6 +290,9 @@ ACMD(do_dig)
     OLC_VAL(d) = 0;
 
     send_to_char(ch, "New room (%d) created.\r\n", rvnum);
+    mudlog(CMP, MAX(LVL_BUILDER, GET_INVIS_LEV(ch)), TRUE,
+      "OLC: %s digs room %d %s of room %d", GET_NAME(ch), rvnum, dirs[dir],
+      GET_ROOM_VNUM(IN_ROOM(ch)));
     cleanup_olc(d, CLEANUP_ALL);
     /* Update rrnum to the correct room rnum after adding the room. */
     rrnum = real_room(rvnum);
@@ -288,24 +322,37 @@ ACMD(do_dig)
 }
 
 /* BuildWalk - OasisOLC Extension by D. Tyler Barnes. */
-/* For buildwalk. Finds the next free vnum in the zone */
+/* For buildwalk. Finds the next free vnum in the zone, skipping both
+ * existing rooms and vnums currently open in redit. */
 static room_vnum redit_find_new_vnum(zone_rnum zone)
 {
   room_vnum vnum = genolc_zone_bottom(zone);
-  room_rnum rnum = real_room(vnum);
+  room_vnum top = zone_table[zone].top;
+  int bot = 0, hi = (int)top_of_world + 1, rnum;
 
-  if (rnum == NOWHERE)
-    return vnum;
+  if (vnum > top)
+    return NOWHERE;
 
-  for(;;) {
-    if (vnum > zone_table[zone].top)
-      return(NOWHERE);
-    if (rnum > top_of_world || world[rnum].number > vnum)
-      break;
-    rnum++;
+  /* Binary-search sorted world[] for the first room with number >= vnum. */
+  while (bot < hi) {
+    int mid = bot + (hi - bot) / 2;
+    if (world[mid].number < vnum)
+      bot = mid + 1;
+    else
+      hi = mid;
+  }
+  rnum = bot;
+
+  for (;;) {
+    if (rnum <= (int)top_of_world && world[rnum].number == vnum) {
+      rnum++;
+    } else if (!find_room_editor(vnum)) {
+      return vnum;
+    }
+    if (vnum == top)
+      return NOWHERE;
     vnum++;
   }
-  return(vnum);
 }
 
 int buildwalk(struct char_data *ch, int dir)
@@ -313,6 +360,7 @@ int buildwalk(struct char_data *ch, int dir)
   char buf[MAX_INPUT_LENGTH];
   room_vnum vnum;
   room_rnum rnum;
+  struct descriptor_data *editor;
 
   if (!IS_NPC(ch) && PRF_FLAGGED(ch, PRF_BUILDWALK) &&
       GET_LEVEL(ch) >= LVL_BUILDER) {
@@ -321,6 +369,10 @@ int buildwalk(struct char_data *ch, int dir)
 
     if (!can_edit_zone(ch, world[IN_ROOM(ch)].zone)) {
       send_to_char(ch, "You do not have build permissions in this zone.\r\n");
+    } else if ((editor = find_room_editor(world[IN_ROOM(ch)].number)) != NULL) {
+      send_to_char(ch, "This room (#%d) is currently being edited by %s.\r\n",
+                   world[IN_ROOM(ch)].number,
+                   editor->character ? PERS(editor->character, ch) : "someone");
     } else if ((vnum = redit_find_new_vnum(world[IN_ROOM(ch)].zone)) == NOWHERE) {
       send_to_char(ch, "No free vnums are available in this zone!\r\n");
     } else {
@@ -329,7 +381,9 @@ int buildwalk(struct char_data *ch, int dir)
        * redit_save_internally handle the room adding. */
       if (d->olc) {
         mudlog(BRF, LVL_IMMORT, TRUE, "SYSERR: buildwalk(): Player already had olc structure.");
-        free(d->olc);
+        /* free() releases the struct and nothing it points at, so
+         * whatever editor left this behind left its working copy too. */
+        cleanup_olc(d, CLEANUP_ALL);
       }
       CREATE(d->olc, struct oasis_olc_data, 1);
       OLC_ZNUM(d) = world[IN_ROOM(ch)].zone;
@@ -349,8 +403,15 @@ int buildwalk(struct char_data *ch, int dir)
       redit_save_internally(d);
       OLC_VAL(d) = 0;
 
-      /* Link rooms */
-      rnum = real_room(vnum);
+      /* Link rooms.  redit_save_internally() can fail to add the room,
+       * and real_room() then answers NOWHERE, which is 65535 -- an index
+       * a long way past the end of world[].  redit's own save path tests
+       * for this at redit.c:290. */
+      if ((rnum = real_room(vnum)) == NOWHERE) {
+        send_to_char(ch, "Something went wrong creating the room.\r\n");
+        cleanup_olc(d, CLEANUP_ALL);
+        return (0);
+      }
       CREATE(EXIT(ch, dir), struct room_direction_data, 1);
       EXIT(ch, dir)->to_room = rnum;
       CREATE(world[rnum].dir_option[rev_dir[dir]], struct room_direction_data, 1);
@@ -358,7 +419,14 @@ int buildwalk(struct char_data *ch, int dir)
 
       /* Report room creation to user */
       send_to_char(ch, "%sRoom #%d created by BuildWalk.%s\r\n", yel, vnum, nrm);
-      cleanup_olc(d, CLEANUP_STRUCTS);
+      mudlog(CMP, MAX(LVL_BUILDER, GET_INVIS_LEV(ch)), TRUE,
+        "OLC: %s creates room %d with buildwalk", GET_NAME(ch), vnum);
+      /* CLEANUP_STRUCTS is a bare free() of the room, and add_room()
+       * deep-copies the name and description through copy_room_strings(),
+       * so the two strdup'd above were dropped on the floor -- every room
+       * a builder walks into a wall to create.  do_dig, which is the same
+       * sequence, uses CLEANUP_ALL. */
+      cleanup_olc(d, CLEANUP_ALL);
 
       return (1);
 

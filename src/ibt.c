@@ -52,10 +52,9 @@ static const char *ibt_types[]={
 
 /* Internal (static) functions */
 static IBT_DATA *new_ibt(void);
-static void free_ibt_list(IBT_DATA *first_ibt, IBT_DATA *last_ibt);
+static void free_ibt_list(IBT_DATA **first_ibt, IBT_DATA **last_ibt);
 static IBT_DATA *read_ibt(char *filename, FILE *fp);
 static IBT_DATA *get_first_ibt(int mode);
-static IBT_DATA *get_last_ibt(int mode);
 static bool is_ibt_logger(IBT_DATA *ibtData, struct char_data *ch);
 /* Internal (static) OLC functions */
 static void ibtedit_setup(struct descriptor_data *d);
@@ -79,7 +78,7 @@ static IBT_DATA *new_ibt(void)
    ibtData->level      = 0;
    ibtData->id_num     = NOBODY;
    ibtData->room       = NOWHERE;
-   ibtData->dated      = 0;
+   ibtData->dated      = time(NULL);
 
    for (i=0; i<IBT_ARRAY_MAX; i++)
      ibtData->flags[i]   = 0;
@@ -87,20 +86,18 @@ static IBT_DATA *new_ibt(void)
    return ibtData;
 }
 
-static void free_ibt_list(IBT_DATA *first_ibt, IBT_DATA *last_ibt)
+static void free_ibt_list(IBT_DATA **first_ibt, IBT_DATA **last_ibt)
 {
-  IBT_DATA **top_ptr, **bot_ptr, *this_ibt;
+  IBT_DATA *this_ibt;
 
-  if ((first_ibt == NULL) || (last_ibt == NULL)) return;
+  if (!first_ibt || !last_ibt || (*first_ibt == NULL) || (*last_ibt == NULL))
+    return;
 
-  top_ptr = &(first_ibt);
-  bot_ptr = &(last_ibt);
-
-  while (first_ibt) {
-    this_ibt = first_ibt;
+  while (*first_ibt) {
+    this_ibt = *first_ibt;
 
     /* Disconnect from the list */
-    UNLINK(this_ibt, first_ibt, last_ibt, next, prev);
+    UNLINK(this_ibt, *first_ibt, *last_ibt, next, prev);
 
     /* Free the strings first */
     if (this_ibt->body)  STRFREE(this_ibt->body);
@@ -112,8 +109,8 @@ static void free_ibt_list(IBT_DATA *first_ibt, IBT_DATA *last_ibt)
     DISPOSE(this_ibt);
   }
 
-  *(top_ptr) = NULL;
-  *(bot_ptr) = NULL;
+  *first_ibt = NULL;
+  *last_ibt = NULL;
 }
 static IBT_DATA *read_ibt( char *filename, FILE *fp )
 {
@@ -162,7 +159,7 @@ static IBT_DATA *read_ibt( char *filename, FILE *fp )
                 STRFREE( id_num );
               }  
               if ( dated ) {
-                ibtData->dated = atol(dated);
+                ibtData->dated = (time_t)atoll(dated);
                 STRFREE( dated );
               }  
               if ( !ibtData->name )
@@ -243,31 +240,28 @@ void load_ibt_file(int mode)
 {
    char filename[MAX_INPUT_LENGTH];
    FILE *fp;
-   IBT_DATA *ibtData, *first_ibt, *last_ibt;
+   IBT_DATA *ibtData, **first_ibt, **last_ibt;
 
    switch(mode) {
      case SCMD_BUG : sprintf( filename, "%s",BUGS_FILE );
-                     first_ibt = first_bug;
-                     last_ibt  = last_bug;
+                     first_ibt = &first_bug;
+                     last_ibt  = &last_bug;
                      break;
      case SCMD_IDEA: sprintf( filename, "%s",IDEAS_FILE );
-                     first_ibt = first_idea;
-                     last_ibt  = last_idea;
+                     first_ibt = &first_idea;
+                     last_ibt  = &last_idea;
                      break;
      case SCMD_TYPO: sprintf( filename, "%s",TYPOS_FILE );
-                     first_ibt = first_typo;
-                     last_ibt  = last_typo;
+                     first_ibt = &first_typo;
+                     last_ibt  = &last_typo;
                      break;
      default       : log("SYSERR: Invalid mode (%d) in load_ibt_file", mode);
                      return;
    }
 
    /* Remove and free the old list */
-   if ((first_ibt) && (last_ibt)) {
+   if ((*first_ibt) && (*last_ibt))
      free_ibt_list(first_ibt, last_ibt);
-     first_ibt = NULL;
-     last_ibt = NULL;
-   }
 
    if( ( fp = fopen( filename, "r" ) ) == NULL ) {
       log("No File: %s", filename);
@@ -286,6 +280,20 @@ void load_ibt_file(int mode)
    }
 
    return;
+}
+
+static bool ibt_is_in_progress(const IBT_DATA *ibtData)
+{
+  struct descriptor_data *d;
+
+  if (!ibtData)
+    return FALSE;
+
+  for (d = descriptor_list; d; d = d->next)
+    if (d->str == &(ibtData->body))
+      return TRUE;
+
+  return FALSE;
 }
 
 void save_ibt_file(int mode)
@@ -318,6 +326,8 @@ void save_ibt_file(int mode)
    {
      for (ibtData = first_ibt;ibtData;ibtData=ibtData->next)
      {
+       if (ibt_is_in_progress(ibtData))
+         continue;
        if (ibtData->text && *(ibtData->text))
          fprintf(fp,"Text      %s~\n",ibtData->text);
        if (ibtData->body && *(ibtData->body))
@@ -329,7 +339,9 @@ void save_ibt_file(int mode)
        if (ibtData->id_num != NOBODY)
          fprintf(fp,"IdNum     %ld\n",ibtData->id_num);
        if (ibtData->dated != 0)
-         fprintf(fp,"Dated     %ld\n",ibtData->dated);
+         /* long long is at least 64 bits, so it holds any time_t in use (even
+          * where long is 32 bits); the text format is the same as before. */
+         fprintf(fp,"Dated     %lld\n",(long long)ibtData->dated);
        fprintf(fp,"Level     %d\n",ibtData->level);
        fprintf(fp,"Room      %d\n",ibtData->room);
        fprintf(fp,"Flags     %d %d %d %d\n",ibtData->flags[0],ibtData->flags[1],
@@ -358,23 +370,6 @@ static IBT_DATA *get_first_ibt(int mode)
   return (first_ibt);
 }
 
-static IBT_DATA *get_last_ibt(int mode)
-{
-  IBT_DATA *last_ibt = NULL;
-
-  switch(mode) {
-    case SCMD_BUG : last_ibt = last_bug;
-                    break;
-    case SCMD_IDEA: last_ibt = last_idea;
-                    break;
-    case SCMD_TYPO: last_ibt = last_typo;
-                    break;
-    default       : log("SYSERR: Invalid mode (%d) in get_last_ibt", mode);
-                    break;
-  }
-  return (last_ibt);
-}
-
 static IBT_DATA *get_ibt_by_num(int mode, int target_num)
 {
   int no=0;
@@ -391,30 +386,36 @@ static IBT_DATA *get_ibt_by_num(int mode, int target_num)
   return NULL;
 }
 
-/* Search the IBT list, and return true if ibt is found there */
-static bool ibt_in_list(int mode, IBT_DATA *ibt)
+/* Find the 1-based position of an IBT entry in its list, or 0 if not present. */
+static int ibt_find_num(int mode, const IBT_DATA *ibt)
 {
   IBT_DATA *target_ibt, *first_ibt;
+  int num = 0;
 
-  if ((first_ibt = get_first_ibt(mode)) == NULL) return FALSE;
+  if ((first_ibt = get_first_ibt(mode)) == NULL)
+    return (0);
 
-  for (target_ibt=first_ibt;target_ibt;target_ibt=target_ibt->next) {
-    if (target_ibt == ibt) {
-      return TRUE;
-    }
+  for (target_ibt = first_ibt; target_ibt; target_ibt = target_ibt->next) {
+    num++;
+    if (target_ibt == ibt)
+      return (num);
   }
-  return FALSE;
+  return (0);
 }
 
 /* Free up an IBT struct, removing it from the list if necessary */
 /* returns TRUE on success                                       */
 static bool free_ibt(int mode, IBT_DATA *ibtData)
 {
+  int removed_num;
+
   if (ibtData == NULL) return FALSE;
 
   /* If this IBT is in the IBT list, take it out */
-  if (ibt_in_list(mode, ibtData)) {
-	switch(mode) {
+  if ((removed_num = ibt_find_num(mode, ibtData)) > 0) {
+    struct descriptor_data *d;
+
+    switch(mode) {
       case SCMD_BUG : UNLINK(ibtData,first_bug,last_bug,next,prev);
                       break;
       case SCMD_IDEA: UNLINK(ibtData,first_idea,last_idea,next,prev);
@@ -422,12 +423,19 @@ static bool free_ibt(int mode, IBT_DATA *ibtData)
       case SCMD_TYPO: UNLINK(ibtData,first_typo,last_typo,next,prev);
                       break;
     }
+
+    /* Removing an entry shifts later entries down by 1; keep open editors aligned. */
+    for (d = descriptor_list; d; d = d->next)
+      if (STATE(d) == CON_IBTEDIT && d->olc && OLC_VAL(d) == mode &&
+          OLC_NUM(d) > removed_num)
+        OLC_NUM(d)--;
   }
 
   /* Free the strings first */
-  if (ibtData->body) STRFREE(ibtData->body);
-  if (ibtData->name) STRFREE(ibtData->name);
-  if (ibtData->text) STRFREE(ibtData->text);
+  if (ibtData->body)  STRFREE(ibtData->body);
+  if (ibtData->name)  STRFREE(ibtData->name);
+  if (ibtData->text)  STRFREE(ibtData->text);
+  if (ibtData->notes) STRFREE(ibtData->notes);
 
   /* And free the struct */
   DISPOSE(ibtData);
@@ -455,7 +463,7 @@ ACMD(do_ibt)
 {
   char arg[MAX_STRING_LENGTH], arg2[MAX_STRING_LENGTH];
   char buf[MAX_STRING_LENGTH], *arg_text, imp[30], timestr[128];
-  int i, num_res, num_unres;
+  int i, num_res, num_unres, nlen;
   size_t len = 0;
   IBT_DATA *ibtData, *first_ibt;
   int ano=0;
@@ -529,7 +537,8 @@ ACMD(do_ibt)
           send_to_char(ch, "%sRoom : %s%d\r\n",QCYN, QYEL, ibtData->room);
         }
         send_to_char(ch, "%sTitle: %s%s\r\n",QCYN, QYEL, ibtData->text);
-        send_to_char(ch, "%s%s Details%s\r\n%s\r\n",QCYN, ibt_types[subcmd], QYEL, ibtData->body);
+        send_to_char(ch, "%s%s Details%s\r\n%s\r\n",QCYN, ibt_types[subcmd], QYEL,
+                     ibtData->body ? ibtData->body : "");
         if (ibtData->notes && *(ibtData->notes))
           send_to_char(ch, "%s%s Notes%s\r\n%s\r\n",QCYN, ibt_types[subcmd], QYEL, ibtData->notes);
         send_to_char(ch, "%s%s Status: %s%s%s%s\r\n",QCYN, ibt_types[subcmd],
@@ -573,10 +582,10 @@ ACMD(do_ibt)
 
         if (IBT_FLAGGED(ibtData, IBT_RESOLVED)) {
           if (GET_LEVEL(ch) < LVL_IMMORT) {
-            len += snprintf(buf + len, sizeof(buf) - len, "%s%s%3d|%s%s\r\n",
+            nlen = snprintf(buf + len, sizeof(buf) - len, "%s%s%3d|%s%s\r\n",
                                   imp, QGRN, i, ibtData->text, QNRM);
           } else {
-            len += snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%-12s%s|%s%6d%s|%s%5d%s|%s%s%s\r\n",
+            nlen = snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%-12s%s|%s%6d%s|%s%5d%s|%s%s%s\r\n",
                                   imp, QGRN, i, QGRN,
                                   QGRN, ibtData->name, QGRN,
                                   QGRN, ibtData->room, QGRN,
@@ -586,11 +595,11 @@ ACMD(do_ibt)
           num_res++;
         } else if (IBT_FLAGGED(ibtData, IBT_INPROGRESS)) {
           if (GET_LEVEL(ch) < LVL_IMMORT) {
-            len += snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%s%s\r\n",
+            nlen = snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%s%s\r\n",
                                   imp, QYEL, i, QGRN,
                                   QYEL, ibtData->text, QNRM);
           } else {
-            len += snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%-12s%s|%s%6d%s|%s%5d%s|%s%s%s\r\n",
+            nlen = snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%-12s%s|%s%6d%s|%s%5d%s|%s%s%s\r\n",
                                   imp, QYEL, i, QGRN,
                                   QYEL, ibtData->name, QGRN,
                                   QYEL, ibtData->room, QGRN,
@@ -600,11 +609,11 @@ ACMD(do_ibt)
           num_unres++;
         } else {
           if (GET_LEVEL(ch) < LVL_IMMORT) {
-            len += snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%s%s\r\n",
+            nlen = snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%s%s\r\n",
                                   imp, QRED, i, QGRN,
                                   QRED, ibtData->text, QNRM);
           } else {
-            len += snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%-12s%s|%s%6d%s|%s%5d%s|%s%s%s\r\n",
+            nlen = snprintf(buf + len, sizeof(buf) - len, "%s%s%3d%s|%s%-12s%s|%s%6d%s|%s%5d%s|%s%s%s\r\n",
                                   imp, QRED, i, QGRN,
                                   QRED, ibtData->name, QGRN,
                                   QRED, ibtData->room, QGRN,
@@ -613,11 +622,25 @@ ACMD(do_ibt)
           }
           num_unres++;
         }
-        if (len > sizeof(buf))
+        /* snprintf() returns the length it wanted to write, so adding it
+         * blind would carry len past sizeof(buf): buf + len would then be
+         * off the end of the array and sizeof(buf) - len would underflow
+         * into a huge size_t, making the next call an unbounded write.
+         * Drop the line that does not fit rather than keep half of it --
+         * every line here ends in a colour code, and half of one is a
+         * broken escape sequence on the player's screen. */
+        if (nlen < 0 || len + nlen >= sizeof(buf)) {
+          /* snprintf() has already written as much of the line as fits and
+           * terminated it.  Cut the buffer back to the last complete line,
+           * or page_string() below prints the fragment -- which is the
+           * half-written colour code this is meant to avoid. */
+          buf[len] = '\0';
           break;
+        }
+        len += nlen;
       }
       if ((num_res + num_unres) > 0) {
-        len += snprintf(buf + len, sizeof(buf) - len,
+        nlen = snprintf(buf + len, sizeof(buf) - len,
                 "\n\r%s%d %ss in file. %s%d%s resolved, %s%d%s unresolved%s\r\n"
                 "%s%ss in %sRED%s are unresolved %ss.\r\n"
                 "%s%ss in %sYELLOW%s are in-progress %ss.\r\n"
@@ -626,13 +649,38 @@ ACMD(do_ibt)
                 QCYN, ibt_types[subcmd], QRED, QCYN, CMD_NAME,
                 QCYN, ibt_types[subcmd], QYEL, QCYN, CMD_NAME,
                 QCYN, ibt_types[subcmd], QGRN, QCYN, CMD_NAME);
+        if (nlen >= 0 && len + nlen < sizeof(buf))
+          len += nlen;
+        else
+          buf[len] = '\0';
       } else {
-        len += snprintf(buf + len, sizeof(buf) - len, "No %ss have been found that were reported by you!\r\n", CMD_NAME);
+        /* Nothing was listed on this path -- every len += in the loop is
+         * paired with one of the counters -- so len is the heading alone and
+         * this cannot overshoot today.  Written the same way as the three
+         * above it regardless, so that the buffer staying in range is visible
+         * here rather than resting on a property of two counters. */
+        nlen = snprintf(buf + len, sizeof(buf) - len, "No %ss have been found that were reported by you!\r\n", CMD_NAME);
+        if (nlen >= 0 && len + nlen < sizeof(buf))
+          len += nlen;
+        else
+          buf[len] = '\0';
       }
       if (GET_LEVEL(ch) >= LVL_GRGOD) {
-        len += snprintf(buf + len, sizeof(buf) - len, "%sYou may use %s remove, resolve or edit to change the list..%s\r\n", QCYN, CMD_NAME, QNRM);
+        nlen = snprintf(buf + len, sizeof(buf) - len, "%sYou may use %s remove, resolve or edit to change the list..%s\r\n", QCYN, CMD_NAME, QNRM);
+        if (nlen >= 0 && len + nlen < sizeof(buf))
+          len += nlen;
+        else
+          buf[len] = '\0';
       }
-      snprintf(buf + len, sizeof(buf) - len, "%sYou may use %s%s show <number>%s to see more indepth about the %s.%s\r\n", QCYN, QYEL, CMD_NAME, QCYN, CMD_NAME, QNRM);
+      /* Last write in the branch, so len goes nowhere after this -- but the
+       * fragment does: snprintf() has already written as much of the line as
+       * fits and terminated it, and page_string() below prints what is in
+       * buf.  A listing that filled the buffer would end mid-sentence, or
+       * mid-escape where the cut lands inside one of the colour codes.  Drop
+       * it, the same as the three above. */
+      nlen = snprintf(buf + len, sizeof(buf) - len, "%sYou may use %s%s show <number>%s to see more indepth about the %s.%s\r\n", QCYN, QYEL, CMD_NAME, QCYN, CMD_NAME, QNRM);
+      if (nlen < 0 || len + nlen >= sizeof(buf))
+        buf[len] = '\0';
     } else {
       snprintf(buf + len, sizeof(buf) - len, "No %ss have been reported!\r\n", CMD_NAME);
     }
@@ -642,9 +690,16 @@ ACMD(do_ibt)
   }
   else if (is_abbrev(arg,"submit"))
   {
+    if (!ch->desc)
+      return;
     if (!*arg_text) {
       send_to_char(ch, "You need to add a heading!\r\n");
       return;
+    }
+    if (!IS_NPC(ch)) {
+      REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_IDEA);
+      REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_BUG);
+      REMOVE_BIT_AR(PLR_FLAGS(ch), PLR_TYPO);
     }
     switch (subcmd) {
       case SCMD_IDEA: SET_BIT_AR(PLR_FLAGS(ch), PLR_IDEA);
@@ -730,6 +785,19 @@ ACMD(do_ibt)
       send_to_char(ch, "%s not found\r\n", ibt_types[subcmd]);
       return;
     } else {
+      struct descriptor_data *d;
+
+      for (d = descriptor_list; d; d = d->next) {
+        if (d->str == &(ibtData->body)) {
+          send_to_char(ch, "Wait until the author finishes writing that %s before removing it.\r\n", CMD_NAME);
+          return;
+        }
+        if (STATE(d) == CON_IBTEDIT && d->olc && OLC_VAL(d) == subcmd && OLC_NUM(d) == ano) {
+          send_to_char(ch, "That %s is currently being edited by %s.\r\n",
+            ibt_types[subcmd], d->character ? GET_NAME(d->character) : "someone");
+          return;
+        }
+      }
       if (free_ibt(subcmd, ibtData)) {
         send_to_char(ch,"%s%s Number %d removed.%s\r\n", QCYN, ibt_types[subcmd], ano, QNRM);
         if (CONFIG_IBT_AUTOSAVE) {
@@ -773,6 +841,7 @@ ACMD(do_ibt)
 ACMD(do_oasis_ibtedit)
 {
   int number = NOTHING;
+  IBT_DATA *ibtData;
   struct descriptor_data *d;
   char buf1[MAX_STRING_LENGTH], buf2[MAX_STRING_LENGTH];
 
@@ -796,15 +865,20 @@ ACMD(do_oasis_ibtedit)
     number = atoi(buf1);
 
   /* Validate that the IBT number exists */
-  if (get_ibt_by_num(subcmd, number) == NULL) {
+  if ((ibtData = get_ibt_by_num(subcmd, number)) == NULL) {
     send_to_char(ch, "That %s number doesn't exist!\r\n", ibt_types[subcmd]);
     return;
   }
 
-  /* Check that whatever it is isn't already being edited. */
+  /* Check that whatever it is isn't already being written or edited. */
   for (d = descriptor_list; d; d = d->next) {
+    if (d->str == &(ibtData->body)) {
+      send_to_char(ch, "Wait until the author finishes writing that %s before editing it.\r\n",
+        CMD_NAME);
+      return;
+    }
     if (STATE(d) == CON_IBTEDIT) {
-      if (d->olc && OLC_NUM(d) == number) {
+      if (d->olc && OLC_VAL(d) == subcmd && OLC_NUM(d) == number) {
         send_to_char(ch, "That %s is currently being edited by %s.\r\n",
           ibt_types[subcmd], GET_NAME(d->character));
         return;
@@ -889,20 +963,28 @@ static void ibtedit_save(struct descriptor_data *d)
       ibtData->text = STRALLOC(OLC_IBT(d)->text);
       STRFREE(OLC_IBT(d)->text);
     }
+    if (ibtData->body) {
+      STRFREE(ibtData->body);
+      ibtData->body = NULL;
+    }
     if ((OLC_IBT(d)->body) && *(OLC_IBT(d)->body)) {
-      if (ibtData->body) STRFREE(ibtData->body);
       ibtData->body = STRALLOC(OLC_IBT(d)->body);
       STRFREE(OLC_IBT(d)->body);
+      OLC_IBT(d)->body = NULL;
     }
     if ((OLC_IBT(d)->name) && *(OLC_IBT(d)->name)) {
       if (ibtData->name) STRFREE(ibtData->name);
       ibtData->name = STRALLOC(OLC_IBT(d)->name);
       STRFREE(OLC_IBT(d)->name);
     }
+    if (ibtData->notes) {
+      STRFREE(ibtData->notes);
+      ibtData->notes = NULL;
+    }
     if ((OLC_IBT(d)->notes) && *(OLC_IBT(d)->notes)) {
-      if (ibtData->notes) STRFREE(ibtData->notes);
       ibtData->notes = STRALLOC(OLC_IBT(d)->notes);
       STRFREE(OLC_IBT(d)->notes);
+      OLC_IBT(d)->notes = NULL;
     }
     ibtData->level = OLC_IBT(d)->level;
     ibtData->room  = OLC_IBT(d)->room;
@@ -1160,24 +1242,43 @@ void ibtedit_string_cleanup(struct descriptor_data *d, int terminator)
 /*-------------------------------------------------------------------*/
 void free_ibt_lists()
 {
-  IBT_DATA *first_ibt, *last_ibt;
-  int mode;
+  free_ibt_list(&first_bug, &last_bug);
+  free_ibt_list(&first_idea, &last_idea);
+  free_ibt_list(&first_typo, &last_typo);
+}
 
-  for( mode=0; mode <=2; mode++){
-    first_ibt = get_first_ibt(mode);
-    last_ibt = get_last_ibt(mode);
-    free_ibt_list(first_ibt, last_ibt);
+void clean_ibt_list(int mode, char **writeto)
+{
+  IBT_DATA *ibtData;
+
+  if (!writeto)
+    return;
+
+  for (ibtData = get_first_ibt(mode); ibtData; ibtData = ibtData->next) {
+    if (&(ibtData->body) == writeto) {
+      free_ibt(mode, ibtData);
+      return;
+    }
   }
 }
 
-void clean_ibt_list(int mode)
+int ibt_abort_write(char **writeto)
 {
-  IBT_DATA *ibtData = get_first_ibt(mode), *ibtTemp;
-  while (ibtData) {
-    ibtTemp = ibtData;
-    ibtData = ibtData->next;
-    if (!ibtTemp->body || !*ibtTemp->body) {
-      free_ibt(mode, ibtTemp);
+  static const int modes[] = { SCMD_IDEA, SCMD_BUG, SCMD_TYPO };
+  size_t i;
+
+  if (!writeto)
+    return (0);
+
+  for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+    IBT_DATA *ibtData;
+    for (ibtData = get_first_ibt(modes[i]); ibtData; ibtData = ibtData->next) {
+      if (&(ibtData->body) == writeto) {
+        free_ibt(modes[i], ibtData);
+        return (1);
+      }
     }
   }
+
+  return (0);
 }
