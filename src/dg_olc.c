@@ -739,9 +739,17 @@ void trigedit_parse(struct descriptor_data *d, char *arg)
       break;
 
     case TRIGEDIT_INTENDED:
-      if ((atoi(arg)>=MOB_TRIGGER) || (atoi(arg)<=WLD_TRIGGER))
-        OLC_TRIG(d)->attach_type = atoi(arg);
-      OLC_VAL(d)++;
+      if (*arg && !arg[1] && isdigit((unsigned char)arg[0])) {
+        i = atoi(arg);
+        if (i >= MOB_TRIGGER && i <= WLD_TRIGGER) {
+          OLC_TRIG(d)->attach_type = i;
+          GET_TRIG_TYPE(OLC_TRIG(d)) &= (1U << trigedit_type_count(i)) - 1U;
+          OLC_VAL(d)++;
+          break;
+        }
+      }
+      write_to_output(d, "Invalid choice! Must be %d (Mobiles), %d (Objects), or %d (Rooms).\r\n",
+                      MOB_TRIGGER, OBJ_TRIGGER, WLD_TRIGGER);
       break;
 
     case TRIGEDIT_NARG:
@@ -1574,19 +1582,13 @@ int delete_trigger(trig_rnum rnum, int *stale_refs)
       int dead = 0, on_it = FALSE;
       /* OLC_VAL only names a command while one is being filled in; in the
        * menu it is a leftover. */
-      int editing = (OLC_MODE(dsc) == ZEDIT_COMMAND_TYPE ||
-                     OLC_MODE(dsc) == ZEDIT_IF_FLAG ||
-                     OLC_MODE(dsc) == ZEDIT_ARG1 ||
-                     OLC_MODE(dsc) == ZEDIT_ARG2 ||
-                     OLC_MODE(dsc) == ZEDIT_ARG3 ||
-                     OLC_MODE(dsc) == ZEDIT_SARG1 ||
-                     OLC_MODE(dsc) == ZEDIT_SARG2);
+      int editing = zedit_is_editing_command(OLC_MODE(dsc));
 
       for (cmd_no = 0; OLC_ZONE(dsc)->cmd[cmd_no].command != 'S'; cmd_no++)
         if (OLC_ZONE(dsc)->cmd[cmd_no].command == 'T' &&
             OLC_ZONE(dsc)->cmd[cmd_no].arg2 != NOTHING) {
           if (OLC_ZONE(dsc)->cmd[cmd_no].arg2 == rnum) {
-            OLC_ZONE(dsc)->cmd[cmd_no].command = '*';
+            zedit_disable_command(&OLC_ZONE(dsc)->cmd[cmd_no]);
             dead++;
             if (editing && cmd_no == OLC_VAL(dsc))
               on_it = TRUE;

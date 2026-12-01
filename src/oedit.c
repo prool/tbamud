@@ -716,6 +716,127 @@ static void oedit_disp_menu(struct descriptor_data *d)
   OLC_MODE(d) = OEDIT_MAIN_MENU;
 }
 
+/* Update other open editors after delete_object(drnum) removes object dvnum
+ * and shifts higher object rnums down by one. */
+static void oedit_renumber_open_editors(struct descriptor_data *d,
+                                        obj_rnum drnum, obj_vnum dvnum)
+{
+  struct descriptor_data *dsc;
+  int i, k, cmd_no;
+
+  for (dsc = descriptor_list; dsc; dsc = dsc->next) {
+    if (dsc == d || !dsc->olc)
+      continue;
+
+    if (STATE(dsc) == CON_SEDIT && OLC_SHOP(dsc) && OLC_SHOP(dsc)->producing) {
+      int removed = 0;
+
+      for (i = 0; S_PRODUCT(OLC_SHOP(dsc), i) != NOTHING; ) {
+        if (S_PRODUCT(OLC_SHOP(dsc), i) == drnum) {
+          for (k = i; S_PRODUCT(OLC_SHOP(dsc), k) != NOTHING; k++)
+            S_PRODUCT(OLC_SHOP(dsc), k) = S_PRODUCT(OLC_SHOP(dsc), k + 1);
+          removed++;
+        } else {
+          if (S_PRODUCT(OLC_SHOP(dsc), i) > drnum)
+            S_PRODUCT(OLC_SHOP(dsc), i)--;
+          i++;
+        }
+      }
+
+      if (removed) {
+        /* Compaction shifts displayed row numbers in SEDIT_PRODUCTS_MENU /
+         * SEDIT_DELETE_PRODUCT.  Refresh the product list and cancel any
+         * pending row-number deletion so the builder cannot delete a shifted
+         * neighbor by mistake. */
+        if (OLC_MODE(dsc) == SEDIT_DELETE_PRODUCT ||
+            OLC_MODE(dsc) == SEDIT_PRODUCTS_MENU) {
+          int was_deleting = (OLC_MODE(dsc) == SEDIT_DELETE_PRODUCT);
+
+          if (dsc->character)
+            sedit_products_menu(dsc);
+          else
+            OLC_MODE(dsc) = SEDIT_PRODUCTS_MENU;
+
+          write_to_output(dsc, "\r\nObject %d has been deleted and removed "
+                               "from this shop's product list.%s\r\n", dvnum,
+                          was_deleting
+                            ? " Your pending deletion was cancelled -- please "
+                              "choose again from the updated list."
+                            : "");
+        } else {
+          write_to_output(dsc, "\r\nObject %d has been deleted and removed "
+                               "from the shop you are editing.\r\n", dvnum);
+        }
+      }
+    } else if (STATE(dsc) == CON_ZEDIT && OLC_ZONE(dsc) && OLC_ZONE(dsc)->cmd) {
+      int dead = 0, on_it = FALSE;
+      int editing = zedit_is_editing_command(OLC_MODE(dsc));
+
+      for (cmd_no = 0; OLC_ZONE(dsc)->cmd[cmd_no].command != 'S'; cmd_no++) {
+        struct reset_com *cmd = &OLC_ZONE(dsc)->cmd[cmd_no];
+        int on_cmd = (editing && cmd_no == OLC_VAL(dsc));
+        int arg1_ok = (!on_cmd || OLC_MODE(dsc) == ZEDIT_ARG2 ||
+                       OLC_MODE(dsc) == ZEDIT_ARG3);
+
+        switch (cmd->command) {
+        case 'P':
+          if ((arg1_ok && cmd->arg1 == (int)drnum) ||
+              (!on_cmd && cmd->arg3 == (int)drnum)) {
+            zedit_disable_command(cmd);
+            dead++;
+            if (on_cmd)
+              on_it = TRUE;
+          } else {
+            if (arg1_ok && cmd->arg1 >= 0 && cmd->arg1 != (int)NOTHING &&
+                cmd->arg1 > (int)drnum)
+              cmd->arg1--;
+            if (!on_cmd && cmd->arg3 >= 0 && cmd->arg3 != (int)NOTHING &&
+                cmd->arg3 > (int)drnum)
+              cmd->arg3--;
+          }
+          break;
+        case 'O':
+        case 'G':
+        case 'E':
+          if (arg1_ok && cmd->arg1 >= 0 && cmd->arg1 != (int)NOTHING) {
+            if (cmd->arg1 == (int)drnum) {
+              zedit_disable_command(cmd);
+              dead++;
+              if (on_cmd)
+                on_it = TRUE;
+            } else if (cmd->arg1 > (int)drnum)
+              cmd->arg1--;
+          }
+          break;
+        case 'R':
+          if (!on_cmd && cmd->arg2 >= 0 && cmd->arg2 != (int)NOTHING) {
+            if (cmd->arg2 == (int)drnum) {
+              zedit_disable_command(cmd);
+              dead++;
+            } else if (cmd->arg2 > (int)drnum)
+              cmd->arg2--;
+          }
+          break;
+        default:
+          break;
+        }
+      }
+
+      if (dead)
+        write_to_output(dsc, "\r\nObject %d has been deleted; %d reset "
+                             "command%s in the zone you are editing no longer "
+                             "%s anything.\r\n", dvnum, dead,
+                        dead == 1 ? "" : "s", dead == 1 ? "does" : "do");
+      if (on_it) {
+        OLC_MODE(dsc) = ZEDIT_MAIN_MENU;
+        write_to_output(dsc, "That was the command you were editing, so you "
+                             "are back at the zone menu -- press return for "
+                             "it.\r\n");
+      }
+    }
+  }
+}
+
 /* main loop (of sorts).. basically interpreter throws all input to here. */
 void oedit_parse(struct descriptor_data *d, char *arg)
 {
@@ -868,7 +989,12 @@ void oedit_parse(struct descriptor_data *d, char *arg)
       break;
     case 'x':
     case 'X':
-      write_to_output(d, "Are you sure you want to delete this object? ");
+      if (real_object(OLC_NUM(d)) == NOTHING) {
+        write_to_output(d, "That object has never been saved -- quit without saving instead.\r\n");
+        oedit_disp_menu(d);
+        return;
+      }
+      write_to_output(d, "Are you sure you want to delete object %d? ", OLC_NUM(d));
       OLC_MODE(d) = OEDIT_DELETE;
       break;
     default:
@@ -1221,7 +1347,10 @@ void oedit_parse(struct descriptor_data *d, char *arg)
 
   case OEDIT_DELETE:
     if (*arg == 'y' || *arg == 'Y') {
-      if (delete_object(GET_OBJ_RNUM(OLC_OBJ(d))) != NOTHING) {
+      obj_rnum drnum = real_object(OLC_NUM(d));
+
+      if (drnum != NOTHING && delete_object(drnum) != NOTHING) {
+        oedit_renumber_open_editors(d, drnum, OLC_NUM(d));
         write_to_output(d, "Object deleted.\r\n");
         /* save_all() writes the object file and every zone file the
          * delete just flagged -- and whatever else is on the save list,
@@ -1229,10 +1358,19 @@ void oedit_parse(struct descriptor_data *d, char *arg)
         if (CONFIG_OLC_SAVE && !save_all())
           write_to_output(d, "Not every world file that was waiting to be "
                              "saved could be written; see the syslog.\r\n");
-      } else
-        write_to_output(d, "Couldn't delete the object!\r\n");
 
-      cleanup_olc(d, CLEANUP_ALL);
+        /* Free the editor's detached script list before cleanup_olc(),
+         * which frees OLC_OBJ's strings but not its proto_script. */
+        OLC_OBJ(d)->proto_script = OLC_SCRIPT(d);
+        free_proto_script(OLC_OBJ(d), OBJ_TRIGGER);
+        OLC_SCRIPT(d) = NULL;
+        cleanup_olc(d, CLEANUP_ALL);
+      } else {
+        /* Nothing was deleted, so keep the session open rather than
+         * discarding the builder's unsaved work. */
+        write_to_output(d, "Couldn't delete the object!\r\n");
+        oedit_disp_menu(d);
+      }
     } else if (*arg == 'n' || *arg == 'N') {
       oedit_disp_menu(d);
       OLC_MODE(d) = OEDIT_MAIN_MENU;

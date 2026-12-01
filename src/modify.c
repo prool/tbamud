@@ -120,6 +120,55 @@ void string_write(struct descriptor_data *d, char **writeto, size_t len, long ma
   d->mail_to = mailto;
 }
 
+/* Abort an active string editor session without further user input
+ * (for example when the writer's character is extracted mid-edit). */
+void string_abort(struct descriptor_data *d)
+{
+  if (!d || !d->str)
+    return;
+
+  switch (STATE(d)) {
+    case CON_CEDIT:
+    case CON_TEDIT:
+    case CON_REDIT:
+    case CON_MEDIT:
+    case CON_OEDIT:
+    case CON_PLR_DESC:
+    case CON_TRIGEDIT:
+    case CON_HEDIT:
+    case CON_QEDIT:
+    case CON_IBTEDIT:
+      if (*d->str)
+        free(*d->str);
+      *d->str    = d->backstr;
+      d->backstr = NULL;
+      break;
+    case CON_PLAYING:
+      if (d->character)
+        playing_string_cleanup(d, STRINGADD_ABORT);
+      break;
+    default:
+      log("SYSERR: string_abort: Aborting write from unknown origin (%d).", STATE(d));
+      break;
+  }
+
+  if (d->backstr) {
+    free(d->backstr);
+    d->backstr = NULL;
+  }
+
+  d->str = NULL;
+  d->mail_to = 0;
+  d->max_str = 0;
+  if (d->character && !IS_NPC(d->character)) {
+    REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_BUG);
+    REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_IDEA);
+    REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_TYPO);
+    REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_MAILING);
+    REMOVE_BIT_AR(PLR_FLAGS(d->character), PLR_WRITING);
+  }
+}
+
 /* Add user input to the 'current' string (as defined by d->str). This is still
  * overly complex. */
 void string_add(struct descriptor_data *d, char *str)
@@ -186,6 +235,10 @@ void string_add(struct descriptor_data *d, char *str)
           d->backstr = NULL;
           d->str     = NULL;
           break;
+        case CON_PLAYING:
+          /* Mail, board posts, IBT submissions, and notes are cleaned up
+           * in playing_string_cleanup(). */
+          break;
         default:
           log("SYSERR: string_add: Aborting write from unknown origin.");
           break;
@@ -226,8 +279,15 @@ void string_add(struct descriptor_data *d, char *str)
     };
 
     for (i = 0; cleanup_modes[i].func; i++)
-      if (STATE(d) == cleanup_modes[i].mode)
+      if (STATE(d) == cleanup_modes[i].mode) {
         (*cleanup_modes[i].func)(d, action);
+        break;
+      }
+
+    /* A cleanup handler (such as tedit on conflict or I/O error) may decline
+     * to close the editor so the writer keeps their draft. */
+    if (STATE(d) == CON_TEDIT && d->str)
+      return;
 
     /* Common post cleanup code. */
     d->str = NULL;
@@ -246,7 +306,38 @@ void string_add(struct descriptor_data *d, char *str)
 
 static void playing_string_cleanup(struct descriptor_data *d, int action)
 {
-  if (PLR_FLAGGED(d->character, PLR_MAILING)) {
+  if (d->str == &d->note_buf) {
+    if (action == STRINGADD_SAVE) {
+      struct obj_data *note = d->note_obj;
+      if (note && GET_OBJ_TYPE(note) == ITEM_NOTE && d->character &&
+          (note->carried_by == d->character || note->worn_by == d->character)) {
+        if (note->action_description &&
+            (GET_OBJ_RNUM(note) == NOTHING ||
+             note->action_description != obj_proto[GET_OBJ_RNUM(note)].action_description))
+          free(note->action_description);
+        note->action_description = d->note_buf;
+        d->note_buf = NULL;
+        if (!IS_NPC(d->character))
+          SET_BIT_AR(PLR_FLAGS(d->character), PLR_CRASH);
+      } else {
+        if (d->note_buf) {
+          free(d->note_buf);
+          d->note_buf = NULL;
+        }
+        write_to_output(d, "The note you were writing on is no longer available.\r\n");
+      }
+    } else {
+      if (d->note_buf) {
+        free(d->note_buf);
+        d->note_buf = NULL;
+      }
+      write_to_output(d, "Note aborted.\r\n");
+    }
+    d->note_obj = NULL;
+    return;
+  }
+
+  if (d->character && !IS_NPC(d->character) && PLR_FLAGGED(d->character, PLR_MAILING)) {
     if (action == STRINGADD_SAVE && *d->str) {
       if (store_mail(d->mail_to, GET_IDNUM(d->character), *d->str)) {
         write_to_output(d, "Message sent!\r\n");
@@ -264,41 +355,51 @@ static void playing_string_cleanup(struct descriptor_data *d, int action)
     
     free(*d->str);
     free(d->str);
+    return;
   }
 
-/* We have no way of knowing which slot the post was sent to so we can only
- * give the message.   */
   if (d->mail_to >= BOARD_MAGIC) {
-    board_save_board(d->mail_to - BOARD_MAGIC);
-    if (action == STRINGADD_ABORT)
-      write_to_output(d, "Post not aborted, use REMOVE <post #>.\r\n");
+    if (action == STRINGADD_ABORT) {
+      board_abort_write(d->mail_to - BOARD_MAGIC, d->str);
+      write_to_output(d, "Post aborted.\r\n");
+    } else {
+      d->str = NULL;
+      board_save_board(d->mail_to - BOARD_MAGIC);
+    }
+    return;
   }
-  if (PLR_FLAGGED(d->character, PLR_IDEA)) {
-    if (action == STRINGADD_SAVE && *d->str){
+  if (d->character && !IS_NPC(d->character) && PLR_FLAGGED(d->character, PLR_IDEA)) {
+    if (action == STRINGADD_SAVE && d->str && *d->str) {
+      d->str = NULL;
       write_to_output(d, "Idea saved!\r\n");
       save_ibt_file(SCMD_IDEA);
     } else {
       write_to_output(d, "Idea aborted!\r\n");
-      clean_ibt_list(SCMD_IDEA);
+      clean_ibt_list(SCMD_IDEA, d->str);
     }
+    return;
   }
-  if (PLR_FLAGGED(d->character, PLR_BUG)) {
-    if (action == STRINGADD_SAVE && *d->str){
+  if (d->character && !IS_NPC(d->character) && PLR_FLAGGED(d->character, PLR_BUG)) {
+    if (action == STRINGADD_SAVE && d->str && *d->str) {
+      d->str = NULL;
       write_to_output(d, "Bug saved!\r\n");
       save_ibt_file(SCMD_BUG);
     } else {
       write_to_output(d, "Bug aborted!\r\n");
-      clean_ibt_list(SCMD_BUG);
+      clean_ibt_list(SCMD_BUG, d->str);
     }
+    return;
   }
-  if (PLR_FLAGGED(d->character, PLR_TYPO)) {
-    if (action == STRINGADD_SAVE && *d->str){
+  if (d->character && !IS_NPC(d->character) && PLR_FLAGGED(d->character, PLR_TYPO)) {
+    if (action == STRINGADD_SAVE && d->str && *d->str) {
+      d->str = NULL;
       write_to_output(d, "Typo saved!\r\n");
       save_ibt_file(SCMD_TYPO);
     } else {
       write_to_output(d, "Typo aborted!\r\n");
-      clean_ibt_list(SCMD_TYPO);
+      clean_ibt_list(SCMD_TYPO, d->str);
     }
+    return;
   }
 }
 
@@ -531,6 +632,24 @@ void page_string(struct descriptor_data *d, char *str, int keep_internal)
   show_string(d, actbuf);
 }
 
+/* Dismiss any active pager state on a descriptor. */
+void clear_pager(struct descriptor_data *d)
+{
+  if (!d)
+    return;
+
+  if (d->showstr_vector) {
+    free(d->showstr_vector);
+    d->showstr_vector = NULL;
+  }
+  if (d->showstr_head) {
+    free(d->showstr_head);
+    d->showstr_head = NULL;
+  }
+  d->showstr_count = 0;
+  d->showstr_page = 0;
+}
+
 /* The call that displays the next page. */
 void show_string(struct descriptor_data *d, char *input)
 {
@@ -541,13 +660,7 @@ void show_string(struct descriptor_data *d, char *input)
 
   /* Q is for quit. :) */
   if (LOWER(*buf) == 'q') {
-    free(d->showstr_vector);
-    d->showstr_vector = NULL;
-    d->showstr_count = 0;
-    if (d->showstr_head) {
-      free(d->showstr_head);
-      d->showstr_head = NULL;
-    }
+    clear_pager(d);
     return;
   }
   /* Back up one page internally so we can display it again. */
@@ -571,13 +684,7 @@ void show_string(struct descriptor_data *d, char *input)
    * bleeding. - Welcor */
   if (d->showstr_page + 1 >= d->showstr_count) {
     send_to_char(d->character, "%s\tn", d->showstr_vector[d->showstr_page]);
-    free(d->showstr_vector);
-    d->showstr_vector = NULL;
-    d->showstr_count = 0;
-    if (d->showstr_head) {
-      free(d->showstr_head);
-      d->showstr_head = NULL;
-    }
+    clear_pager(d);
   }
   /* Or if we have more to show.... */
   else {

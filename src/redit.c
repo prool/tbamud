@@ -13,9 +13,11 @@
 #include "interpreter.h"
 #include "db.h"
 #include "boards.h"
+#include "shop.h"
 #include "genolc.h"
 #include "genwld.h"
 #include "genzon.h"
+#include "genshp.h"
 #include "oasis.h"
 #include "improved-edit.h"
 #include "dg_olc.h"
@@ -211,8 +213,10 @@ void redit_setup_existing(struct descriptor_data *d, int real_num)
   room->name = str_udup(world[real_num].name);
   room->description = str_udup(world[real_num].description);
 
-  /* Exits - We allocate only if necessary. */
-  for (counter = 0; counter < DIR_COUNT; counter++) {
+  /* Exits - We allocate only if necessary. Copy all NUM_OF_DIRS slots so
+   * diagonal exits do not remain aliased to world[real_num] when diagonals
+   * are temporarily disabled via cedit. */
+  for (counter = 0; counter < NUM_OF_DIRS; counter++) {
     if (world[real_num].dir_option[counter]) {
       CREATE(room->dir_option[counter], struct room_direction_data, 1);
 
@@ -301,7 +305,7 @@ void redit_save_internally(struct descriptor_data *d)
    * "undefined", which is not a keyword anybody typed and not one the
    * builder wants written to the world file.  Testing NULL alone kept the
    * exit in the commonest way of creating a blank one. */
-  for (j = 0; j < DIR_COUNT; j++) {
+  for (j = 0; j < NUM_OF_DIRS; j++) {
     struct room_direction_data *exit = OLC_ROOM(d)->dir_option[j];
 
     if (exit && exit->to_room == NOWHERE && exit->exit_info == 0 &&
@@ -349,27 +353,29 @@ void redit_save_internally(struct descriptor_data *d)
     if (dsc == d)
       continue;
 
-    if (STATE(dsc) == CON_ZEDIT) {
-      for (j = 0; OLC_ZONE(dsc)->cmd[j].command != 'S'; j++)
-        switch (OLC_ZONE(dsc)->cmd[j].command) {
+    if (STATE(dsc) == CON_ZEDIT && OLC(dsc) && OLC_ZONE(dsc) && OLC_ZONE(dsc)->cmd) {
+      struct reset_com *command;
+      for (command = OLC_ZONE(dsc)->cmd; command->command != 'S'; command++)
+        switch (command->command) {
           case 'O':
           case 'M':
           case 'T':
           case 'V':
-            OLC_ZONE(dsc)->cmd[j].arg3 += (OLC_ZONE(dsc)->cmd[j].arg3 >= room_num);
+            if (command->arg3 != NOWHERE && command->arg3 >= room_num)
+              command->arg3++;
             break;
           case 'D':
-            OLC_ZONE(dsc)->cmd[j].arg2 += (OLC_ZONE(dsc)->cmd[j].arg2 >= room_num);
-            /* Fall through */
           case 'R':
-            OLC_ZONE(dsc)->cmd[j].arg1 += (OLC_ZONE(dsc)->cmd[j].arg1 >= room_num);
+            if (command->arg1 != NOWHERE && command->arg1 >= room_num)
+              command->arg1++;
             break;
           }
-    } else if (STATE(dsc) == CON_REDIT) {
-      for (j = 0; j < DIR_COUNT; j++)
-        if (OLC_ROOM(dsc)->dir_option[j])
-          if (OLC_ROOM(dsc)->dir_option[j]->to_room >= room_num)
-            OLC_ROOM(dsc)->dir_option[j]->to_room++;
+    } else if (STATE(dsc) == CON_REDIT && OLC(dsc) && OLC_ROOM(dsc)) {
+      for (j = 0; j < NUM_OF_DIRS; j++) {
+        struct room_direction_data *exit = OLC_ROOM(dsc)->dir_option[j];
+        if (exit && exit->to_room != NOWHERE && exit->to_room >= room_num)
+          exit->to_room++;
+      }
     }
   }
 }
@@ -602,6 +608,106 @@ static void redit_disp_menu(struct descriptor_data *d)
   OLC_MODE(d) = REDIT_MAIN_MENU;
 }
 
+/* Return another descriptor currently editing room vnum in zedit, if any.
+ * Deleting a room underneath an open zedit session leaves OLC_NUM(dsc)
+ * pointing at a missing room, causing zedit_save_internally() to bail before
+ * copying unsaved zone headers and letting newly completed commands record
+ * NOWHERE. */
+static struct descriptor_data *redit_find_zedit_on_room(struct descriptor_data *d,
+                                                        room_vnum vnum)
+{
+  struct descriptor_data *dsc;
+
+  for (dsc = descriptor_list; dsc; dsc = dsc->next) {
+    if (dsc != d && STATE(dsc) == CON_ZEDIT && dsc->olc &&
+        OLC_NUM(dsc) == vnum)
+      return dsc;
+  }
+  return NULL;
+}
+
+/* Update other open editors after delete_room(drnum) removes room dvnum and
+ * shifts higher room rnums down by one: redit drafts clear exits to NOWHERE
+ * and decrement higher targets across all NUM_OF_DIRS slots; sedit drafts
+ * reset exact vnum matches in S_ROOMS to 0; zedit drafts only need higher
+ * room rnums decremented because redit_find_zedit_on_room() prevents deleting
+ * a room while any zedit session is open on it. */
+static void redit_renumber_open_editors(struct descriptor_data *d,
+                                        room_rnum drnum, room_vnum dvnum)
+{
+  struct descriptor_data *dsc;
+  int j;
+
+  for (dsc = descriptor_list; dsc; dsc = dsc->next) {
+    if (dsc == d || !dsc->olc)
+      continue;
+
+    if (STATE(dsc) == CON_REDIT && OLC_ROOM(dsc)) {
+      int cleared = 0;
+
+      /* Walk all NUM_OF_DIRS slots so hidden diagonal exits stay valid when
+       * CONFIG_DIAGONAL_DIRS is off, matching redit_save_internally(). */
+      for (j = 0; j < NUM_OF_DIRS; j++) {
+        struct room_direction_data *exit = OLC_ROOM(dsc)->dir_option[j];
+        if (!exit || exit->to_room == NOWHERE)
+          continue;
+        if (exit->to_room == drnum) {
+          exit->to_room = NOWHERE;
+          cleared++;
+        } else if (exit->to_room > drnum)
+          exit->to_room--;
+      }
+      if (cleared)
+        write_to_output(dsc, "\r\nRoom %d has been deleted; %d exit%s in the "
+                             "room you are editing now lead%s nowhere.\r\n",
+                        dvnum, cleared, cleared == 1 ? "" : "s",
+                        cleared == 1 ? "s" : "");
+    } else if (STATE(dsc) == CON_SEDIT && OLC_SHOP(dsc) && OLC_SHOP(dsc)->in_room) {
+      int cleared = 0;
+
+      /* S_ROOMS stores room vnums rather than rnums, so replace only exact
+       * matches for the deleted room (matching delete_room() in genwld.c and
+       * sedit_rooms_menu() in sedit.c) and leave higher vnums unchanged. */
+      for (j = 0; S_ROOM(OLC_SHOP(dsc), j) != NOWHERE; j++) {
+        if (S_ROOM(OLC_SHOP(dsc), j) == dvnum) {
+          S_ROOM(OLC_SHOP(dsc), j) = 0;
+          cleared++;
+        }
+      }
+      if (cleared)
+        write_to_output(dsc, "\r\nRoom %d has been deleted; %d room entr%s in "
+                             "the shop you are editing %s been reset to room "
+                             "0.\r\n", dvnum, cleared,
+                        cleared == 1 ? "y" : "ies",
+                        cleared == 1 ? "has" : "have");
+    } else if (STATE(dsc) == CON_ZEDIT && OLC_ZONE(dsc) && OLC_ZONE(dsc)->cmd) {
+      /* zedit_setup() loads only the commands for its own room, and the
+       * X / REDIT_DELETE checks refuse to delete that room, so nothing here
+       * can name drnum.  Shift the rest down, mirroring the insertion loop in
+       * redit_save_internally(). */
+      struct reset_com *cmd;
+
+      for (cmd = OLC_ZONE(dsc)->cmd; cmd->command != 'S'; cmd++)
+        switch (cmd->command) {
+        case 'M':
+        case 'O':
+        case 'T':
+        case 'V':
+          if (cmd->arg3 != (int)NOWHERE && cmd->arg3 > (int)drnum)
+            cmd->arg3--;
+          break;
+        case 'D':
+        case 'R':
+          if (cmd->arg1 != (int)NOWHERE && cmd->arg1 > (int)drnum)
+            cmd->arg1--;
+          break;
+        default:
+          break;
+        }
+    }
+  }
+}
+
 /* The main loop*/
 void redit_parse(struct descriptor_data *d, char *arg)
 {
@@ -752,11 +858,27 @@ void redit_parse(struct descriptor_data *d, char *arg)
       OLC_MODE(d) = REDIT_COPY;
       break;
     case 'x':
-    case 'X':
+    case 'X': {
+      struct descriptor_data *zed;
+
+      if (real_room(OLC_NUM(d)) == NOWHERE) {
+        write_to_output(d, "That room has never been saved -- quit without saving instead.\r\n");
+        redit_disp_menu(d);
+        return;
+      }
+      if ((zed = redit_find_zedit_on_room(d, OLC_NUM(d))) != NULL) {
+        write_to_output(d, "Room %d is currently open in zedit by %s.\r\n",
+                        OLC_NUM(d),
+                        zed->character && d->character
+                          ? PERS(zed->character, d->character) : "someone");
+        redit_disp_menu(d);
+        return;
+      }
       /* Delete the room, prompt first. */
-      write_to_output(d, "Are you sure you want to delete this room? ");
+      write_to_output(d, "Are you sure you want to delete room %d? ", OLC_NUM(d));
       OLC_MODE(d) = REDIT_DELETE;
       break;
+    }
 
     case 's':
     case 'S':
@@ -985,7 +1107,20 @@ void redit_parse(struct descriptor_data *d, char *arg)
   
   case REDIT_DELETE:
     if (*arg == 'y' || *arg == 'Y') {
-      if (delete_room(real_room(OLC_ROOM(d)->number))) {
+      struct descriptor_data *zed = redit_find_zedit_on_room(d, OLC_NUM(d));
+      room_rnum drnum = real_room(OLC_NUM(d));
+
+      if (zed) {
+        write_to_output(d, "Room %d is currently open in zedit by %s.\r\n",
+                        OLC_NUM(d),
+                        zed->character && d->character
+                          ? PERS(zed->character, d->character) : "someone");
+        redit_disp_menu(d);
+        return;
+      }
+
+      if (drnum != NOWHERE && delete_room(drnum)) {
+        redit_renumber_open_editors(d, drnum, OLC_NUM(d));
         write_to_output(d, "Room deleted.\r\n");
         /* Same toggle the save path honours.  save_all() writes the room
          * file and every zone file delete_room() just flagged -- and
@@ -994,10 +1129,17 @@ void redit_parse(struct descriptor_data *d, char *arg)
         if (CONFIG_OLC_SAVE && !save_all())
           write_to_output(d, "Not every world file that was waiting to be "
                              "saved could be written; see the syslog.\r\n");
-      } else
-        write_to_output(d, "Couldn't delete the room!.\r\n");
 
-      cleanup_olc(d, CLEANUP_ALL);
+        /* Free the editor's detached script list along with the working copy. */
+        OLC_ROOM(d)->proto_script = OLC_SCRIPT(d);
+        OLC_SCRIPT(d) = NULL;
+        cleanup_olc(d, CLEANUP_ALL);
+        return;
+      }
+      /* Nothing was deleted, so keep the session open rather than
+       * discarding the builder's unsaved work. */
+      write_to_output(d, "Couldn't delete the room!\r\n");
+      redit_disp_menu(d);
       return;
     } else if (*arg == 'n' || *arg == 'N') {
       redit_disp_menu(d);

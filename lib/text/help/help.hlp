@@ -6413,7 +6413,7 @@ Examples:
 
 See also: CHARM
 #0
-ORDINAL-DIRECTIONS NORTHWEST NORTHEAST SOUTHWEST SOUTHEAST NW SW SE NE STATLIST GEDIT TRUST ZDELETE MOUNTS RIDE TAME PARALYZE PARALYSE HASTE BLOCKING IGNORE COOK CAMPFIRES HORSES ZONE-DELETE IMC LINKLOAD INTERMUD
+ORDINAL-DIRECTIONS NORTHWEST NORTHEAST SOUTHWEST SOUTHEAST NW SW SE NE STATLIST GEDIT TRUST MOUNTS RIDE TAME PARALYZE PARALYSE HASTE BLOCKING IGNORE COOK CAMPFIRES HORSES IMC LINKLOAD INTERMUD
 
    Not implemented.
 
@@ -7440,19 +7440,36 @@ main menu, you will be shown a list to choose from:
 2) Find mob       - Player needs to find a particular mobile.
                   Ends: When the player enters the same room as the target mob.
 3) Kill mob       - Player needs to kill a particular mobile.
-                  Ends: When the target mobile dies, if the player lands the 
-				  killing blow.
+                  Ends: When the player or their group, pets included,
+                  lands the killing blow on the target mobile. Groupmates
+                  and a pet's master must be in the target's zone when
+                  that blow lands.
 4) Save mob       - Player needs to protect or save a particular mobile.
-                  Ends: When every mobile in the same room as the target is 
-				  killed.  The target mobile should be the last mobile left 
-				  in the room.
+                  Ends: When the player or their group, pets included,
+                  kills the last other mobile in the captive's room and
+                  the captive survives the entire attack in stable
+                  condition. The player and killer must both be alive in
+                  the room at the kill and after the death script. For a
+                  single-target rescue, the player or their group can also
+                  heal or bandage an incapacitated or mortally wounded captive.
+                  Treatment must stabilize the captive in an already-cleared
+                  room, even if someone else cleared it.
+                  Players' charmed pets may stay. Killing one gives no
+                  rescue credit. If a pet loses its charm or changes form
+                  during combat or while downed, it still counts as a pet
+                  until it is conscious and out of combat and the current
+                  attack has finished. After that it is an ordinary mobile.
 5) Return object  - Player needs to find a particular object, and return it to 
                     a particular mobile.
                   Ends: When the target object is given to the specified mob.
 				  When you select this quest type, you are automatically asked 
 				  for the mobile vnum to whom the object should be returned.
 6) Clear room     - Player needs to kill all mobiles in a particular room.
-                  Ends: When the last mobile in the target room dies.
+                  Ends: When the player or their group, pets included,
+                  kills the last mobile in the target room. The player
+                  and killer must both be alive in the room at the kill
+                  and after the death script. The pet rules for Save mob
+                  also apply here. Killing a player does not count.
 
 Enter Quest type :
 #31
@@ -13583,6 +13600,45 @@ Thanks to everyone who has donated their time and effort.
 
 See also: AREAS, STOCK, TELEPORTER
 #0
+ZDELETE ZDELETES ZONE-DELETE DELETE-ZONE
+
+Usage: zdelete <zone #>
+       zdelete confirm
+
+   Removes a zone from the world. It always takes both commands.
+
+   'zdelete <zone #>' only reports: what the zone holds, which rooms in other
+zones have exits leading into it, what attaches its triggers, what loads its
+mobs and objects, which shops and quests elsewhere depend on it, which houses
+it holds or opens onto, and how many players are standing in it. Nothing is
+changed.
+
+   'zdelete confirm' then deletes the zone that report named. It takes no zone
+number, so there is nothing to mistype, and it will not work at all until a
+report has been shown to you.
+
+   The report stands for one command only. Anything else you type - another
+command, a social, even a typo - cancels it, and you are told so. Nothing is
+ever deleted except by 'zdelete confirm' typed directly after the report for
+that zone.
+
+   The zone's files are renamed to <name>.deleted and its line is taken out of
+each world index, so the next reboot does not load it. Nothing in memory
+changes, so the zone is still there, and still resets, until that reboot.
+
+   Exits leading into the zone are left alone. After the reboot they cannot be
+walked and are not listed, and nothing in the game says why. That is what the
+report before the confirmation is for - it is the only place that information
+ever appears.
+
+   To undo a deletion, rename the .deleted files back to their original names
+and restore their index lines - in both index and index.mini, wherever the
+zone was listed, and in ascending numeric order, because the index order is
+the order the tables are built in and they are binary-searched. A zone holding
+one of the start rooms cannot be deleted at all.
+
+See also: ZEDIT, ZLIST, ZPURGE, ZRESET
+#34
 ZPURGES
 
 Usage: zpurge <zone #>

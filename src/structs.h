@@ -933,6 +933,8 @@ struct char_special_data
   struct char_data *next_in_furniture; /**< Next person sitting, else NULL */
 
   byte position; /**< Standing, fighting, sleeping, etc. */
+  bool lethal_hit_pending; /**< A lethal hit is still running combat messages. */
+  bool death_in_progress; /**< Death processing has started and extraction is still pending. */
 
   int carry_weight; /**< Carried weight */
   byte carry_items; /**< Number of items carried */
@@ -992,6 +994,8 @@ struct mob_special_data
   byte default_pos;   /**< Default position (standing, sleeping, etc.) */
   byte damnodice;     /**< The number of dice to roll for damage */
   byte damsizedice;   /**< The size of each die rolled for damage. */
+  bool fought_as_player_pet;  /**< Was a player's pet in this fight. Cleared once conscious and out of combat. */
+  bool died_as_player_pet;    /**< Retains pet status until deferred extraction. */
   int innate_aff[AF_ARRAY_MAX]; /**< AFF flags this mob was created with */
 };
 
@@ -1090,6 +1094,8 @@ struct descriptor_data
   int showstr_page;         /**< which page are we currently showing?	*/
   char **str;               /**< for the modify-str system		*/
   char *backstr;            /**< backup string for modify-str system	*/
+  char *note_buf;           /**< draft buffer while writing a paper note */
+  struct obj_data *note_obj;/**< target note object for note_buf         */
   size_t max_str;           /**< maximum size of string in modify-str	*/
   long mail_to;             /**< name for mail system			*/
   int has_prompt;           /**< is the user at a prompt?             */
@@ -1109,6 +1115,8 @@ struct descriptor_data
   struct descriptor_data *snoop_by; /**< And who is snooping this char	*/
   struct descriptor_data *next;     /**< link to next descriptor		*/
   struct oasis_olc_data *olc;       /**< OLC info */
+  zone_vnum zdelete_zone;   /**< zone zdelete reported, awaiting confirmation */
+  int zdelete_armed;        /**< and whether that report is still standing */
   protocol_t *pProtocol;    /**< Kavir plugin */
   
   struct list_data * events;
