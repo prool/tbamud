@@ -481,7 +481,7 @@ void boot_world(void)
   }
 
   if (!no_specials) {
-    log("Loading shops.");
+    //log("Loading shops.");
     index_boot(DB_BOOT_SHP);
   }
 
@@ -742,15 +742,15 @@ void boot_db(void)
   //log("Assigning function pointers:");
 
   if (!no_specials) {
-    log("   Mobiles.");
+    //log("   Mobiles.");
     assign_mobiles();
-    log("   Shopkeepers.");
+    //log("   Shopkeepers.");
     assign_the_shopkeepers();
-    log("   Objects.");
+    //log("   Objects.");
     assign_objects();
-    log("   Rooms.");
+    //log("   Rooms.");
     assign_rooms();
-    log("   Questmasters.");
+    //log("   Questmasters.");
     assign_the_quests();
   }
 

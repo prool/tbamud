@@ -544,12 +544,12 @@ static void init_game(ush_int local_port)
 
   circle_srandom(time(0));
 
-  log("Finding player limit.");
+  //log("Finding player limit.");
   max_players = get_max_players();
 
   /* If copyover mother_desc is already set up */
   if (!fCopyOver) {
-     log ("Opening mother connection.");
+     //log ("Opening mother connection.");
      mother_desc = init_socket (local_port);
   }
 
