@@ -1,7 +1,7 @@
-For compiling in OS Anroid you need uncomment line in file comm.c
-(search "ANDROID" subsctring in source)
+Prools modifications in branch "prool-main"
 
 Prool
-8-jan-2023
-Kharkiv, Ukraine, war
-http://mud.kharkov.org
+
+https://virtustan.net
+
+
