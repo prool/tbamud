@@ -295,9 +295,10 @@ void redit_save_internally(struct descriptor_data *d)
    * direction therefore leaves a room_direction_data behind, and save_rooms()
    * writes every non-NULL exit -- browsing a room's exits and saving used to
    * bake "0 0 -1" into the world file.  Drop the ones the builder never
-   * filled in.  An exit with a description, a keyword or door flags is kept
-   * even when it leads nowhere: that is the idiom for a direction you can
-   * look at but not walk through.
+   * filled in.  An exit with a description, a keyword, a key or door flags is
+   * kept even when it leads nowhere: that is the idiom for a direction you can
+   * look at but not walk through, and a key is kept unless it is 0 or NOTHING,
+   * the two "no key" values in world files.
    *
    * The fields are tested with exit_field_unset() rather than against NULL,
    * because opening the keyword prompt and pressing return does not leave a
@@ -309,6 +310,7 @@ void redit_save_internally(struct descriptor_data *d)
     struct room_direction_data *exit = OLC_ROOM(d)->dir_option[j];
 
     if (exit && exit->to_room == NOWHERE && exit->exit_info == 0 &&
+        (exit->key == NOTHING || exit->key == 0) &&
         exit_field_unset(exit->keyword) &&
         exit_field_unset(exit->general_description)) {
       /* Now that a dropped exit can carry strings, they go with it. */
@@ -681,19 +683,31 @@ static void redit_renumber_open_editors(struct descriptor_data *d,
                         cleared == 1 ? "y" : "ies",
                         cleared == 1 ? "has" : "have");
     } else if (STATE(dsc) == CON_ZEDIT && OLC_ZONE(dsc) && OLC_ZONE(dsc)->cmd) {
-      /* zedit_setup() loads only the commands for its own room, and the
-       * X / REDIT_DELETE checks refuse to delete that room, so nothing here
-       * can name drnum.  Shift the rest down, mirroring the insertion loop in
-       * redit_save_internally(). */
-      struct reset_com *cmd;
+      /* zedit_setup() loads commands owned by its room, which can include
+       * cross-room MOB_TRIGGER/OBJ_TRIGGER T/V commands whose arg3 names
+       * another room.  The X / REDIT_DELETE checks refuse to delete the room
+       * zedit is open on, so M/O/D/R cannot name drnum, but a cross-room T/V
+       * can; disable it to match delete_room()'s '*' cancellation so
+       * save_zone() cannot index world[drnum] out of bounds. */
+      int cmd_no, dead = 0, on_it = FALSE;
+      int editing = zedit_is_editing_command(OLC_MODE(dsc));
 
-      for (cmd = OLC_ZONE(dsc)->cmd; cmd->command != 'S'; cmd++)
+      for (cmd_no = 0; OLC_ZONE(dsc)->cmd[cmd_no].command != 'S'; cmd_no++) {
+        struct reset_com *cmd = &OLC_ZONE(dsc)->cmd[cmd_no];
         switch (cmd->command) {
         case 'M':
         case 'O':
+          if (cmd->arg3 != (int)NOWHERE && cmd->arg3 > (int)drnum)
+            cmd->arg3--;
+          break;
         case 'T':
         case 'V':
-          if (cmd->arg3 != (int)NOWHERE && cmd->arg3 > (int)drnum)
+          if (cmd->arg3 == (int)drnum) {
+            zedit_disable_command(cmd);
+            dead++;
+            if (editing && cmd_no == OLC_VAL(dsc))
+              on_it = TRUE;
+          } else if (cmd->arg3 != (int)NOWHERE && cmd->arg3 > (int)drnum)
             cmd->arg3--;
           break;
         case 'D':
@@ -704,6 +718,19 @@ static void redit_renumber_open_editors(struct descriptor_data *d,
         default:
           break;
         }
+      }
+
+      if (dead)
+        write_to_output(dsc, "\r\nRoom %d has been deleted; %d reset "
+                             "command%s in the zone you are editing no longer "
+                             "%s anything.\r\n", dvnum, dead,
+                        dead == 1 ? "" : "s", dead == 1 ? "does" : "do");
+      if (on_it) {
+        OLC_MODE(dsc) = ZEDIT_MAIN_MENU;
+        write_to_output(dsc, "That was the command you were editing, so you "
+                             "are back at the zone menu -- press return for "
+                             "it.\r\n");
+      }
     }
   }
 }
@@ -964,7 +991,7 @@ void redit_parse(struct descriptor_data *d, char *arg)
       return;
     case '4':
       OLC_MODE(d) = REDIT_EXIT_KEY;
-      write_to_output(d, "Enter key number : ");
+      write_to_output(d, "Enter key vnum (-1 for none, return to keep) : ");
       return;
     case '5':
       OLC_MODE(d) = REDIT_EXIT_DOORFLAGS;
@@ -1011,14 +1038,33 @@ void redit_parse(struct descriptor_data *d, char *arg)
     redit_disp_exit_menu(d);
     return;
 
-  case REDIT_EXIT_KEY:
-    number = atoi(arg);
-    if (number < 0)
-      OLC_EXIT(d)->key = NOTHING;
-    else
-      OLC_EXIT(d)->key = number;
+  case REDIT_EXIT_KEY: {
+    const char *p = arg;
+    char *endptr;
+    long val;
+
+    while (*p && isspace((unsigned char)*p))
+      p++;
+    if (!*p) {
+      /* Pressing return leaves the existing key untouched. */
+      redit_disp_exit_menu(d);
+      return;
+    }
+
+    errno = 0;
+    val = strtol(p, &endptr, 10);
+    while (*endptr && isspace((unsigned char)*endptr))
+      endptr++;
+    if (endptr == p || *endptr != '\0' || errno == ERANGE ||
+        val > (long)IDXTYPE_MAX || (val >= 0 && (obj_vnum)val == NOTHING)) {
+      write_to_output(d, "Invalid key number, try again : ");
+      return;
+    }
+
+    OLC_EXIT(d)->key = (val < 0) ? NOTHING : (obj_vnum)val;
     redit_disp_exit_menu(d);
     return;
+  }
 
   case REDIT_EXIT_DOORFLAGS:
     number = atoi(arg);

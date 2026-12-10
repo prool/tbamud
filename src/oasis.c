@@ -114,10 +114,27 @@ void cleanup_olc(struct descriptor_data *d, byte cleanup_type)
       free(OLC_ZONE(d)->builders);
     if (OLC_ZONE(d)->name)
       free(OLC_ZONE(d)->name);
-    if (OLC_ZONE(d)->cmd)
+    if (OLC_ZONE(d)->cmd) {
+      int subcmd;
+
+      for (subcmd = 0; OLC_ZONE(d)->cmd[subcmd].command != 'S'; subcmd++) {
+        free(OLC_ZONE(d)->cmd[subcmd].sarg1);
+        free(OLC_ZONE(d)->cmd[subcmd].sarg2);
+      }
       free(OLC_ZONE(d)->cmd);
+    }
     free(OLC_ZONE(d));
   }
+  free(OLC(d)->zedit_orig_ids);
+  OLC(d)->zedit_orig_ids = NULL;
+  OLC(d)->zedit_num_orig_ids = 0;
+  OLC(d)->zedit_has_orig_ids = FALSE;
+  OLC(d)->zedit_hook_disabled = 0;
+  OLC(d)->zedit_edit_cmd = '\0';
+  OLC(d)->zedit_edit_if_flag = FALSE;
+  OLC(d)->zedit_edit_arg1_vnum = NOTHING;
+  OLC(d)->zedit_edit_arg3_vnum = NOTHING;
+  OLC(d)->zedit_edit_id = 0;
 
   /* Check for a shop.  free_shop doesn't perform sanity checks, we must be
    * careful here. OLC_SHOP(d) is a _copy_ - no pointers to the original. Just
